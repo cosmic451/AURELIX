@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AURELIX Auto Engine
 // @author       Cosmic
-// @version      0.7.4
+// @version      0.7.5
 // @description  AURELIX automation engine with smart combat, presets, resource recovery, Gate/Wave & Dungeon auto loot, and adaptive targeting.
 // @icon         https://raw.githubusercontent.com/cosmic451/afb-assets/main/aurelixauto.png
 // @match        https://demonicscans.org/*
@@ -487,7 +487,7 @@ const AURELIX_TRACE = (() => {
    ========================================================= */
 
 const AURELIX_UPDATE = Object.freeze({
-  currentVersion: '0.7.4',
+  currentVersion: '0.7.5',
 
   releaseURL:
     'https://raw.githubusercontent.com/cosmic451/AURELIX/refs/heads/main/release.json',
@@ -3181,12 +3181,12 @@ async function aurelixGetUpdateStatus(force = false) {
 })();
 
 /* ========================================================================
-   MODULE 6: COMBAT & AUTOMATION ENGINE (window.AURELIX_ENGINE v0.7.4)
+   MODULE 6: COMBAT & AUTOMATION ENGINE (window.AURELIX_ENGINE v0.7.5)
    Target selection, Phases 1-3, Adaptive Slash, Skills, Loadouts, Potions & Loot.
    ======================================================================== */
 (() => {
   'use strict';
-  const ENGINE_VERSION = '0.7.4';
+  const ENGINE_VERSION = '0.7.5';
   const ENGINE_STORE = Object.freeze({
     settings: 'aurelix_engine_settings_v030',
     targets: 'aurelix_engine_target_policy_v030',
@@ -3823,6 +3823,8 @@ async function aurelixGetUpdateStatus(force = false) {
       stoppedAt: null,
       elapsedBeforeStopMs: 0,
       completedTargets: {},
+      completedTargetsMeta: {},
+      staminaByTarget: {},
       stats: {
         completed: 0,
         attacks: 0,
@@ -3910,6 +3912,8 @@ async function aurelixGetUpdateStatus(force = false) {
       elapsedMs: runtimeElapsedMs(),
       summary: state.session.stats,
       completedTargets: clone(state.session.completedTargets || {}),
+      completedTargetsMeta: clone(state.session.completedTargetsMeta || {}),
+      staminaByTarget: clone(state.session.staminaByTarget || {}),
       resources: { ...(window.AURELIX?.getReport?.()?.resources?.player || {}), ...state.liveResources },
       currentTarget: state.currentTarget,
       currentPlan: state.currentPlan,
@@ -3950,6 +3954,25 @@ async function aurelixGetUpdateStatus(force = false) {
     const name = String(target?.name || 'Unknown Target').trim() || 'Unknown Target';
     state.session.completedTargets ||= {};
     state.session.completedTargets[name] = (Number(state.session.completedTargets[name]) || 0) + 1;
+    const source = target?.source === 'dungeon' ? 'dungeon' : 'gate';
+    const isBoss = !!target?.isBoss || target?.catalogType === 'dungeon-boss-slot' || target?.catalogType === 'gate-family';
+    state.session.completedTargetsMeta ||= {};
+    const metaKey = `${source}|${isBoss ? 'boss' : 'normal'}|${name}`;
+    const prev = state.session.completedTargetsMeta[metaKey] || { name, source, isBoss, count: 0 };
+    prev.count = (Number(prev.count) || 0) + 1;
+    state.session.completedTargetsMeta[metaKey] = prev;
+  }
+  function recordTargetStaminaSpent(target, amount) {
+    const spent = Math.max(0, Number(amount) || 0);
+    if (!(spent > 0)) return;
+    const name = String(target?.name || 'Unknown Target').trim() || 'Unknown Target';
+    const source = target?.source === 'dungeon' ? 'dungeon' : 'gate';
+    const isBoss = !!target?.isBoss || target?.catalogType === 'dungeon-boss-slot' || target?.catalogType === 'gate-family';
+    state.session.staminaByTarget ||= {};
+    const metaKey = `${source}|${isBoss ? 'boss' : 'normal'}|${name}`;
+    const prev = state.session.staminaByTarget[metaKey] || { name, source, isBoss, stamina: 0 };
+    prev.stamina = (Number(prev.stamina) || 0) + spent;
+    state.session.staminaByTarget[metaKey] = prev;
   }
   function normalizeSettings(next) {
     const mode = ['full', 'gate', 'dungeon'].includes(next?.mode) ? next.mode : DEFAULT_SETTINGS.mode;
@@ -5865,6 +5888,21 @@ async function aurelixGetUpdateStatus(force = false) {
     state[key] = state[key].filter(x => String(x.id) !== String(id));
     if (state[key].length === before) return false;
     saveObject(kind === 'equipment' ? ENGINE_STORE.equipmentPresets : ENGINE_STORE.petPresets, state[key]);
+    const assignField = kind === 'equipment' ? 'equipmentPresetId' : 'petPresetId';
+    let assignmentsChanged = false;
+    for (const [targetKey, assignment] of Object.entries(state.loadoutAssignments || {})) {
+      if (!assignment || String(assignment[assignField] ?? '') !== String(id)) continue;
+      assignment[assignField] = null;
+      if (!assignment.equipmentPresetId && !assignment.petPresetId) {
+        delete state.loadoutAssignments[targetKey];
+      }
+      assignmentsChanged = true;
+    }
+    if (assignmentsChanged) {
+      saveObject(ENGINE_STORE.loadoutAssignments, state.loadoutAssignments);
+      state.failedLoadoutGroups.clear();
+      state.failedLoadoutAt.clear();
+    }
     if (kind === 'equipment' && String(state.activeLoadout.equipmentPresetId || '') === String(id)) state.activeLoadout.equipmentPresetId = null;
     if (kind === 'pet' && String(state.activeLoadout.petPresetId || '') === String(id)) state.activeLoadout.petPresetId = null;
     emit(); return true;
@@ -6222,6 +6260,7 @@ async function aurelixGetUpdateStatus(force = false) {
       : Math.max(0, Number(skill.staminaDisplayCost) || 0);
     state.session.stats.attacks += 1;
     state.session.stats.staminaUsed += spentStamina;
+    recordTargetStaminaSpent(mainTarget, spentStamina);
     combatPaceSucceeded();
     pushLog('skill', `✨ ${skill.name} relayed through ${carrier.name} → ${mainTarget.name}.`);
     emit();
@@ -7339,6 +7378,7 @@ async function aurelixGetUpdateStatus(force = false) {
     return {
       source: 'gate',
       name: lootCardName(card),
+      isBoss: String(card.dataset?.boss || '') === '1' || /\bboss\b/i.test(card.textContent || ''),
       gateId: parseNumber(wave?.gateId),
       waveId: parseNumber(wave?.waveId),
       monsterId,
@@ -7581,35 +7621,42 @@ async function aurelixGetUpdateStatus(force = false) {
     }
     const attempted = new Set();
     let claimedAny = false;
-    const dungeonRecovery = stopOnRecovery && queue.length > 0 && queue.every(c => c.source === 'dungeon');
-    const batchSize = dungeonRecovery ? 4 : 1;
-    for (let offset = 0; offset < queue.length; offset += batchSize) {
-      if (state.status !== ENGINE_STATES.RUNNING) break;
-      const batch = queue.slice(offset, offset + batchSize);
-      const verifiedBatch = dungeonRecovery
-        ? await mapWithConcurrency(batch, 4, candidate => verifyLootCandidate(candidate))
-        : null;
-      for (let i = 0; i < batch.length; i++) {
+    const normalQueue = queue.filter(c => !c?.isBoss);
+    const bossQueue = queue.filter(c => !!c?.isBoss);
+    const runQueue = async (items, isNormalBatch) => {
+      const batchSize = isNormalBatch ? 5 : 1;
+      for (let offset = 0; offset < items.length; offset += batchSize) {
         if (state.status !== ENGINE_STATES.RUNNING) break;
-        const candidate = batch[i];
-        if (attempted.has(candidate.key)) continue;
-        attempted.add(candidate.key);
-        const result = await claimOneLoot(candidate, verifiedBatch ? verifiedBatch[i] : undefined);
-        if (!result.ok) continue;
-        claimedAny = true;
-        if (!stopOnRecovery) {
-          await sleep(20);
-          continue;
+        const batch = items.slice(offset, offset + batchSize);
+        const verifiedBatch = isNormalBatch
+          ? await mapWithConcurrency(batch, 5, candidate => verifyLootCandidate(candidate))
+          : null;
+        let batchClaimed = false;
+        for (let i = 0; i < batch.length; i++) {
+          if (state.status !== ENGINE_STATES.RUNNING) break;
+          const candidate = batch[i];
+          if (attempted.has(candidate.key)) continue;
+          attempted.add(candidate.key);
+          const result = await claimOneLoot(candidate, verifiedBatch ? verifiedBatch[i] : undefined);
+          if (!result.ok) continue;
+          claimedAny = true;
+          batchClaimed = true;
+          if (!stopOnRecovery && !isNormalBatch) await sleep(20);
         }
-        const after = await fetchFreshPlayerState();
-        if (after && startingLevel > 0 && Number(after.level) > startingLevel) {
-          if (!(after.stamina > 0) && Number.isFinite(after.staminaMax) && after.staminaMax > 0) state.liveResources.stamina = after.staminaMax;
-          pushLog('success', `🎉 AUTO LOOT — LEVEL UP ${startingLevel} → ${after.level}.`);
-          emit();
-          return 'recovered';
+        if (stopOnRecovery && batchClaimed) {
+          const after = await fetchFreshPlayerState();
+          if (after && startingLevel > 0 && Number(after.level) > startingLevel) {
+            if (!(after.stamina > 0) && Number.isFinite(after.staminaMax) && after.staminaMax > 0) state.liveResources.stamina = after.staminaMax;
+            pushLog('success', `🎉 AUTO LOOT — LEVEL UP ${startingLevel} → ${after.level}.`);
+            emit();
+            return 'recovered';
+          }
         }
       }
-    }
+      return 'done';
+    };
+    if (normalQueue.length && await runQueue(normalQueue, true) === 'recovered') return 'recovered';
+    if (bossQueue.length && await runQueue(bossQueue, false) === 'recovered') return 'recovered';
     return claimedAny ? 'claimed' : 'none';
   }
   async function runPendingDungeonLootSweep() {
@@ -8052,6 +8099,7 @@ async function aurelixGetUpdateStatus(force = false) {
       state.session.stats.attacks += 1;
       state.session.stats.damage += Math.max(0, hit);
       state.session.stats.staminaUsed += spentStamina;
+      recordTargetStaminaSpent(target, spentStamina);
       const markEffect = skill.behavior === 'direct' ? updateMarkStateFromResponse(target, data) : { active: markTurns(target) > 0, reduced: false, turns: markTurns(target), applied: false };
       if (skill.behavior === 'direct' && hit > 0 && !markEffect.reduced) observeDirectSkillDamage(target, skill, hit);
       if (data?.phase?.changed === true) {
@@ -8277,6 +8325,7 @@ async function aurelixGetUpdateStatus(force = false) {
       state.session.stats.attacks += 1;
       state.session.stats.damage += Math.max(0, hit);
       state.session.stats.staminaUsed += slash.stamina;
+      recordTargetStaminaSpent(target, slash.stamina);
       const calibrationTag = critical ? ' [critical calibration]' : (slash.calibration ? ' [calibration]' : '');
       const markPrefix = markEffect.applied
         ? `🌙 Mark ${markEffect.turns}/${markEffect.total} • `
@@ -8707,6 +8756,8 @@ async function aurelixGetUpdateStatus(force = false) {
       stoppedAt: null,
       elapsedBeforeStopMs: 0,
       completedTargets: {},
+      completedTargetsMeta: {},
+      staminaByTarget: {},
       stats: {
         completed: 0,
         attacks: 0,
@@ -8840,6 +8891,8 @@ async function aurelixGetUpdateStatus(force = false) {
       elapsedMs: runtimeElapsedMs(),
       summary: clone(state.session.stats),
       completedTargets: clone(state.session.completedTargets || {}),
+      completedTargetsMeta: clone(state.session.completedTargetsMeta || {}),
+      staminaByTarget: clone(state.session.staminaByTarget || {}),
       resources: { ...clone(window.AURELIX?.getReport?.()?.resources?.player || {}), ...clone(state.liveResources) },
       currentTarget: clone(state.currentTarget),
       currentPlan: clone(state.currentPlan),
@@ -8918,14 +8971,19 @@ async function aurelixGetUpdateStatus(force = false) {
     };
     const verify = loadObject(ENGINE_STORE.manualSnapshot, {});
     const checkpoint = loadObject(ENGINE_STORE.checkpoint, {});
+    const verifiedSettings = loadObject(ENGINE_STORE.settings, {});
     const verifiedTargets = loadObject(ENGINE_STORE.targets, {});
     const verifiedAssignments = loadObject(ENGINE_STORE.loadoutAssignments, {});
+    const expectedSettings = JSON.stringify(clone(state.settings));
+    const expectedTargets = JSON.stringify(clone(state.targetPolicy));
+    const expectedAssignments = JSON.stringify(clone(state.loadoutAssignments));
     const verified = verify?.savedAt === savedAt &&
       checkpoint?.savedAt === savedAt &&
-      JSON.stringify(verifiedTargets) === JSON.stringify(state.targetPolicy) &&
-      JSON.stringify(verify?.targets || {}) === JSON.stringify(state.targetPolicy) &&
-      JSON.stringify(verifiedAssignments) === JSON.stringify(state.loadoutAssignments) &&
-      JSON.stringify(checkpoint?.loadoutAssignments || {}) === JSON.stringify(state.loadoutAssignments);
+      JSON.stringify(verifiedSettings) === expectedSettings &&
+      JSON.stringify(verifiedTargets) === expectedTargets &&
+      JSON.stringify(verify?.targets || {}) === expectedTargets &&
+      JSON.stringify(verifiedAssignments) === expectedAssignments &&
+      JSON.stringify(checkpoint?.loadoutAssignments || {}) === expectedAssignments;
     const ok = Object.values(results).every(Boolean) && verified;
     pushLog(ok ? 'success' : 'error', ok ? 'Configuration saved permanently.' : 'Configuration save verification failed.', { savedAt, results, verified });
     return { ok, savedAt, results, verified };
@@ -8984,12 +9042,12 @@ async function aurelixGetUpdateStatus(force = false) {
 })();
 
 /* ========================================================================
-   MODULE 7: GAME CONTROL CONSOLE UI (v0.7.4)
+   MODULE 7: GAME CONTROL CONSOLE UI (v0.7.5)
    Floating UI console, CSS themes, view renderers, diagnostics & live sync.
    ======================================================================== */
 (() => {
   'use strict';
-  const VERSION = '0.7.4';
+  const VERSION = '0.7.5';
   const STORE = Object.freeze({
     tab: 'aurelix_ui_tab_v020',
     minimized: 'aurelix_ui_minimized_v020',
@@ -9134,76 +9192,124 @@ async function aurelixGetUpdateStatus(force = false) {
     line-height: 1.5;
     font-weight: 500;
     -webkit-font-smoothing: antialiased;
-    background: var(--ax-root-bg);
-    border-radius: 12px;
+    padding: 6px;
+    background: linear-gradient(
+      135deg,
+      rgba(255, 255, 255, 0.14) 0%,
+      color-mix(in srgb, var(--ax-cyan) 16%, rgba(255, 255, 255, 0.04)) 28%,
+      rgba(255, 255, 255, 0.04) 50%,
+      color-mix(in srgb, var(--ax-violet) 16%, rgba(255, 255, 255, 0.05)) 74%,
+      rgba(255, 255, 255, 0.15) 100%
+    );
+    backdrop-filter: blur(18px) saturate(200%);
+    -webkit-backdrop-filter: blur(18px) saturate(200%);
+    clip-path: polygon(
+      24px 0%,
+      calc(100% - 14px) 0%,
+      100% 14px,
+      100% calc(100% - 24px),
+      calc(100% - 24px) 100%,
+      14px 100%,
+      0% calc(100% - 14px),
+      0% 24px
+    );
+    border: 0;
+    border-radius: 0;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.55),
+      inset 0 -1px 0 rgba(255, 255, 255, 0.20),
+      inset 1px 0 0 rgba(255, 255, 255, 0.25),
+      inset -1px 0 0 rgba(255, 255, 255, 0.25);
+    filter: drop-shadow(0 0 4px color-mix(in srgb, var(--ax-cyan) 8%, transparent)) drop-shadow(0 16px 32px rgba(0, 0, 0, 0.78));
     overflow: hidden;
     isolation: isolate;
     color-scheme: dark;
-
-    /* Apply glowing border animation */
-    border: 1px solid var(--ax-cyan);
-    animation: containerGlow 8s infinite alternate ease-in-out;
   }
 
-  /* GPU Effects - Disabled by default for low-end device safety */
+  /* Flowing gradient line inside crystal glass border frame when visual effects are ON */
   #aurelix-ui:not(.ax-effects-off)::before {
-    content: ""; position: absolute; inset: 0; z-index: 5; pointer-events: none; border-radius: inherit; padding: 2px;
-    background: conic-gradient(from var(--ax-orbit), transparent 0deg 60deg, var(--ax-cyan) 120deg, var(--ax-blue) 180deg, transparent 240deg 360deg);
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
-    animation: axOrbit 5s linear infinite; opacity: 0.6;
+    content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+    background: conic-gradient(from var(--ax-orbit), transparent 0deg 40deg, var(--ax-cyan) 100deg, var(--ax-gold) 160deg, var(--ax-violet) 220deg, transparent 280deg 360deg);
+    animation: axOrbit 4s linear infinite; opacity: 0.92;
   }
   @keyframes axOrbit { to { --ax-orbit: 360deg; } }
-  #aurelix-ui.ax-effects-off { animation: none !important; border-color: var(--ax-line-strong) !important; box-shadow: 0 25px 50px -12px rgba(0,0,0,0.7) !important; }
+  #aurelix-ui.ax-effects-off {
+    animation: none !important; border: 0 !important; border-radius: 0 !important;
+    clip-path: polygon(24px 0%, calc(100% - 14px) 0%, 100% 14px, 100% calc(100% - 24px), calc(100% - 24px) 100%, 14px 100%, 0% calc(100% - 14px), 0% 24px) !important;
+  }
   #aurelix-ui.ax-effects-off::before, #aurelix-ui.ax-effects-off::after { display: none !important; }
   #aurelix-ui.ax-effects-off *:not(.ax-scan-spinner) { animation: none !important; transition-duration: 0s !important; }
 
-  /* Minimal, Clean Themes */
-  #aurelix-ui[data-theme="crimsonCore"] { --ax-root-bg: linear-gradient(145deg, #18090a 0%, #0d0404 100%); --ax-header-bg: rgba(20, 6, 7, 0.98); --ax-card-bg: rgba(30, 10, 12, 0.4); --ax-cyan: #ef4444; --ax-blue: #f97316; }
-  #aurelix-ui[data-theme="aegis"] { --ax-root-bg: linear-gradient(145deg, #0a131e 0%, #050a11 100%); --ax-header-bg: rgba(6, 15, 26, 0.98); --ax-card-bg: rgba(15, 30, 48, 0.4); --ax-cyan: #38bdf8; --ax-blue: #3b82f6; }
-  #aurelix-ui[data-theme="abyss"] { --ax-root-bg: linear-gradient(145deg, #11091f 0%, #07040e 100%); --ax-header-bg: rgba(14, 7, 28, 0.98); --ax-card-bg: rgba(25, 12, 45, 0.4); --ax-cyan: #c084fc; --ax-blue: #8b5cf6; }
-  #aurelix-ui[data-theme="royal"] { --ax-root-bg: linear-gradient(145deg, #180a1e 0%, #0a030d 100%); --ax-card-bg: rgba(33, 12, 49, 0.45); --ax-cyan: #f472b6; --ax-blue: #d946ef; }
-  #aurelix-ui[data-theme="forge"] { --ax-root-bg: linear-gradient(145deg, #1e0e07 0%, #0a0402 100%); --ax-card-bg: rgba(50, 16, 6, 0.45); --ax-cyan: #fb923c; --ax-blue: #f97316; }
-  #aurelix-ui[data-theme="emerald"] { --ax-root-bg: linear-gradient(145deg, #051c14 0%, #020b08 100%); --ax-card-bg: rgba(5, 39, 29, 0.45); --ax-cyan: #34d399; --ax-blue: #10b981; }
-  #aurelix-ui[data-theme="nova"] { --ax-root-bg: linear-gradient(145deg, #1a0810 0%, #0d0307 100%); --ax-card-bg: rgba(50, 11, 25, 0.45); --ax-cyan: #fb7185; --ax-blue: #e11d48; }
+  /* High-Contrast Saturated Themes */
+  #aurelix-ui[data-theme="crimsonCore"] { --ax-root-bg: linear-gradient(155deg, #1d0507 0%, #090202 100%); --ax-header-bg: rgba(28, 5, 7, 0.98); --ax-nav-bg: #120304; --ax-card-bg: rgba(38, 8, 10, 0.82); --ax-panel: #140405; --ax-panel-soft: #26080b; --ax-text: #fff5f5; --ax-muted: #f5b4b8; --ax-line: rgba(255, 59, 59, 0.34); --ax-line-strong: rgba(255, 80, 80, 0.7); --ax-cyan: #ff3b3b; --ax-blue: #ff7a18; --ax-violet: #ff2a85; --ax-gold: #ffd166; }
+  #aurelix-ui[data-theme="aegis"] { --ax-root-bg: radial-gradient(circle at 18% 12%, rgba(0, 212, 255, 0.2), transparent 40%), linear-gradient(155deg, #061426 0%, #03070e 100%); --ax-header-bg: rgba(6, 18, 34, 0.98); --ax-nav-bg: #040d1a; --ax-card-bg: rgba(9, 25, 45, 0.84); --ax-panel: #061221; --ax-panel-soft: #0c213a; --ax-text: #f0f9ff; --ax-muted: #9dd5f7; --ax-line: rgba(0, 212, 255, 0.32); --ax-line-strong: rgba(0, 212, 255, 0.68); --ax-cyan: #00d4ff; --ax-blue: #2563eb; --ax-violet: #a855f7; --ax-gold: #ffe047; }
+  #aurelix-ui[data-theme="abyss"] { --ax-root-bg: linear-gradient(155deg, #130629 0%, #05020c 100%); --ax-header-bg: rgba(18, 6, 36, 0.98); --ax-nav-bg: #0b0318; --ax-card-bg: rgba(28, 10, 56, 0.84); --ax-panel: #110524; --ax-panel-soft: #200a40; --ax-text: #faf5ff; --ax-muted: #d6b8ff; --ax-line: rgba(192, 102, 255, 0.34); --ax-line-strong: rgba(192, 102, 255, 0.7); --ax-cyan: #d580ff; --ax-blue: #7c3aed; --ax-violet: #f43f5e; --ax-gold: #fde047; }
+  #aurelix-ui[data-theme="royal"] { --ax-root-bg: linear-gradient(155deg, #21062b 0%, #09020c 100%); --ax-header-bg: #180420; --ax-nav-bg: #0f0215; --ax-card-bg: rgba(42, 9, 58, 0.84); --ax-panel: #180420; --ax-panel-soft: #2c083b; --ax-text: #fff5fc; --ax-muted: #f3b8e6; --ax-line: rgba(255, 79, 200, 0.34); --ax-line-strong: rgba(255, 79, 200, 0.72); --ax-cyan: #ff4fc8; --ax-blue: #d946ef; --ax-violet: #a855f7; --ax-gold: #ffe659; }
+  #aurelix-ui[data-theme="forge"] { --ax-root-bg: linear-gradient(155deg, #260d04 0%, #0a0301 100%); --ax-header-bg: #1d0902; --ax-nav-bg: #130601; --ax-card-bg: rgba(54, 18, 5, 0.84); --ax-panel: #1d0902; --ax-panel-soft: #361205; --ax-text: #fff8f3; --ax-muted: #ffc49e; --ax-line: rgba(255, 132, 36, 0.34); --ax-line-strong: rgba(255, 132, 36, 0.72); --ax-cyan: #ff8424; --ax-blue: #ff4500; --ax-violet: #ff2a5f; --ax-gold: #ffe135; }
+  #aurelix-ui[data-theme="emerald"] { --ax-root-bg: linear-gradient(155deg, #032116 0%, #010a06 100%); --ax-header-bg: #031a11; --ax-nav-bg: #02110b; --ax-card-bg: rgba(5, 42, 29, 0.84); --ax-panel: #031a11; --ax-panel-soft: #062e20; --ax-text: #f0fff8; --ax-muted: #9df0ca; --ax-line: rgba(16, 255, 160, 0.32); --ax-line-strong: rgba(16, 255, 160, 0.68); --ax-cyan: #10ffa0; --ax-blue: #00d484; --ax-violet: #38bdf8; --ax-gold: #e4ff47; }
+  #aurelix-ui[data-theme="nova"] { --ax-root-bg: linear-gradient(155deg, #240512 0%, #0b0105 100%); --ax-header-bg: #1b030d; --ax-nav-bg: #110208; --ax-card-bg: rgba(52, 8, 25, 0.84); --ax-panel: #1b030d; --ax-panel-soft: #300617; --ax-text: #fff4f7; --ax-muted: #ffb8ca; --ax-line: rgba(255, 64, 118, 0.34); --ax-line-strong: rgba(255, 64, 118, 0.72); --ax-cyan: #ff4076; --ax-blue: #ff0844; --ax-violet: #d946ef; --ax-gold: #ffe44d; }
 
   #aurelix-ui[data-theme="cyberpunk"] {
-    --ax-bg:#0d0208; --ax-bg-2:#1a0b1c; --ax-panel:rgba(20,5,25,.90); --ax-panel-soft:rgba(30,10,40,.78);
-    --ax-cyan:#00ffcc; --ax-blue:#ff00ff; --ax-violet:#bc13fe; --ax-gold:#fcee0a;
-    --ax-root-bg: radial-gradient(circle at 80% 20%,rgba(0,255,204,.15),transparent 40%), radial-gradient(circle at 20% 80%,rgba(255,0,255,.15),transparent 40%), linear-gradient(145deg,#0d0208 0%,#1a0b1c 100%);
-    --ax-header-bg:rgba(20,5,25,.95); --ax-nav-bg:rgba(15,3,20,.95); --ax-card-bg:rgba(30,10,40,.5);
+    --ax-bg:#0a0108; --ax-bg-2:#1c0521; --ax-panel:#120319; --ax-panel-soft:#240630;
+    --ax-text:#f7ffff; --ax-muted:#e2b3ff;
+    --ax-line:rgba(0,255,213,.36); --ax-line-strong:rgba(0,255,213,.75);
+    --ax-cyan:#00ffd5; --ax-blue:#ff00e6; --ax-violet:#c41cff; --ax-gold:#ffea00;
+    --ax-root-bg: radial-gradient(circle at 82% 18%,rgba(0,255,213,.24),transparent 40%), radial-gradient(circle at 18% 82%,rgba(255,0,230,.24),transparent 42%), linear-gradient(155deg,#0a0108 0%,#1c0521 100%);
+    --ax-header-bg:rgba(20,3,26,.98); --ax-nav-bg:rgba(13,2,18,.98); --ax-card-bg:rgba(32,6,42,.82);
   }
   #aurelix-ui[data-theme="frostbite"] {
-    --ax-bg:#010a15; --ax-bg-2:#031429; --ax-panel:rgba(5,25,50,.90); --ax-panel-soft:rgba(10,35,65,.78);
-    --ax-cyan:#00e5ff; --ax-blue:#0088ff; --ax-violet:#55aaff; --ax-gold:#aaddff;
-    --ax-root-bg: radial-gradient(circle at 75% 25%,rgba(0,229,255,.15),transparent 40%), radial-gradient(circle at 25% 75%,rgba(0,136,255,.15),transparent 40%), linear-gradient(145deg,#010a15 0%,#031429 100%);
-    --ax-header-bg:rgba(5,25,50,.95); --ax-nav-bg:rgba(3,20,40,.95); --ax-card-bg:rgba(10,35,65,.5);
+    --ax-bg:#010814; --ax-bg-2:#021630; --ax-panel:#04162d; --ax-panel-soft:#08264c;
+    --ax-text:#f2fbff; --ax-muted:#9fdcff;
+    --ax-line:rgba(0,229,255,.35); --ax-line-strong:rgba(0,229,255,.74);
+    --ax-cyan:#00eaff; --ax-blue:#007bff; --ax-violet:#66b2ff; --ax-gold:#e0f7ff;
+    --ax-root-bg: radial-gradient(circle at 78% 20%,rgba(0,234,255,.24),transparent 40%), radial-gradient(circle at 22% 80%,rgba(0,123,255,.22),transparent 42%), linear-gradient(155deg,#010814 0%,#021630 100%);
+    --ax-header-bg:rgba(4,20,42,.98); --ax-nav-bg:rgba(2,14,32,.98); --ax-card-bg:rgba(7,30,60,.82);
   }
   #aurelix-ui[data-theme="voidglitch"] {
-    --ax-bg:#05000a; --ax-bg-2:#0a0015; --ax-panel:rgba(15,0,25,.90); --ax-panel-soft:rgba(25,0,40,.78);
-    --ax-cyan:#39ff14; --ax-blue:#cc00ff; --ax-violet:#ff003c; --ax-gold:#ffb300;
-    --ax-root-bg: radial-gradient(circle at 85% 15%,rgba(57,255,20,.12),transparent 30%), radial-gradient(circle at 15% 85%,rgba(204,0,255,.12),transparent 30%), linear-gradient(145deg,#05000a 0%,#0a0015 100%);
-    --ax-header-bg:rgba(15,0,25,.95); --ax-nav-bg:rgba(10,0,20,.95); --ax-card-bg:rgba(25,0,40,.5);
+    --ax-bg:#040008; --ax-bg-2:#0e001c; --ax-panel:#0d0018; --ax-panel-soft:#1b0030;
+    --ax-text:#f8fff8; --ax-muted:#d5a6ff;
+    --ax-line:rgba(57,255,20,.34); --ax-line-strong:rgba(57,255,20,.72);
+    --ax-cyan:#39ff14; --ax-blue:#d500ff; --ax-violet:#ff0044; --ax-gold:#ffc400;
+    --ax-root-bg: radial-gradient(circle at 84% 16%,rgba(57,255,20,.20),transparent 36%), radial-gradient(circle at 16% 84%,rgba(213,0,255,.20),transparent 36%), linear-gradient(155deg,#040008 0%,#0e001c 100%);
+    --ax-header-bg:rgba(14,0,26,.98); --ax-nav-bg:rgba(8,0,16,.98); --ax-card-bg:rgba(22,0,38,.82);
   }
-  #aurelix-ui[data-theme="aurora"] { --ax-root-bg: radial-gradient(circle at 15% 15%,rgba(45,212,191,.22),transparent 38%), radial-gradient(circle at 85% 80%,rgba(168,85,247,.2),transparent 42%), linear-gradient(145deg,#04151b,#100a22); --ax-header-bg:rgba(5,22,29,.96); --ax-nav-bg:rgba(7,15,29,.96); --ax-card-bg:rgba(15,38,49,.48); --ax-cyan:#2dd4bf; --ax-blue:#8b5cf6; --ax-violet:#c084fc; --ax-gold:#f9e27d; }
-  #aurelix-ui[data-theme="solarFlare"] { --ax-root-bg: radial-gradient(circle at 82% 12%,rgba(251,191,36,.24),transparent 36%), radial-gradient(circle at 12% 88%,rgba(239,68,68,.18),transparent 40%), linear-gradient(145deg,#260b05,#0e0302); --ax-header-bg:rgba(38,11,5,.97); --ax-nav-bg:rgba(24,6,4,.96); --ax-card-bg:rgba(70,22,9,.42); --ax-cyan:#fb923c; --ax-blue:#ef4444; --ax-violet:#f43f5e; --ax-gold:#fde047; }
-  #aurelix-ui[data-theme="obsidianGold"] { --ax-root-bg: radial-gradient(circle at 50% -10%,rgba(234,179,8,.16),transparent 42%), linear-gradient(145deg,#11100d,#030303); --ax-header-bg:rgba(15,14,11,.98); --ax-nav-bg:rgba(8,8,7,.98); --ax-card-bg:rgba(39,35,24,.46); --ax-cyan:#eab308; --ax-blue:#f59e0b; --ax-violet:#d6b96d; --ax-gold:#fff1a8; }
-  #aurelix-ui[data-theme="sakuraNight"] { --ax-root-bg: radial-gradient(circle at 80% 18%,rgba(244,114,182,.2),transparent 38%), radial-gradient(circle at 18% 82%,rgba(129,140,248,.17),transparent 42%), linear-gradient(145deg,#1d0b1b,#090611); --ax-header-bg:rgba(29,11,27,.97); --ax-nav-bg:rgba(18,7,19,.97); --ax-card-bg:rgba(55,20,50,.44); --ax-cyan:#f472b6; --ax-blue:#818cf8; --ax-violet:#e879f9; --ax-gold:#fbcfe8; }
-  #aurelix-ui[data-theme="pitchBlack"] { --ax-root-bg:linear-gradient(145deg,#000,#080808); --ax-header-bg:#050505; --ax-nav-bg:#020202; --ax-card-bg:#111; --ax-panel:#080808; --ax-panel-soft:#121212; --ax-text:#fff; --ax-muted:#cbd5e1; --ax-line:rgba(255,255,255,.18); --ax-line-strong:rgba(255,255,255,.35); --ax-cyan:#00e5ff; --ax-blue:#4f8cff; --ax-violet:#b66cff; --ax-gold:#ffe45c; }
-  #aurelix-ui[data-theme="toxicMatrix"] { --ax-root-bg:linear-gradient(145deg,#010702,#061208); --ax-header-bg:#020a04; --ax-nav-bg:#010602; --ax-card-bg:#09170c; --ax-panel:#041007; --ax-panel-soft:#0a1b0e; --ax-text:#fff; --ax-muted:#c8e6cf; --ax-line:rgba(57,255,20,.22); --ax-line-strong:rgba(57,255,20,.5); --ax-cyan:#39ff14; --ax-blue:#00e676; --ax-violet:#b2ff59; --ax-gold:#f4ff81; }
-  #aurelix-ui[data-theme="inferno"] { --ax-root-bg:linear-gradient(145deg,#120100,#260500); --ax-header-bg:#160200; --ax-nav-bg:#0d0100; --ax-card-bg:#2a0904; --ax-panel:#180300; --ax-panel-soft:#2d0a04; --ax-text:#fff; --ax-muted:#ffd4c4; --ax-line:rgba(255,120,40,.25); --ax-line-strong:rgba(255,160,55,.55); --ax-cyan:#ff6a00; --ax-blue:#ff2d00; --ax-violet:#ff006e; --ax-gold:#ffe600; }
-  #aurelix-ui[data-theme="spectralGlass"] { --ax-root-bg:linear-gradient(145deg,rgba(2,8,18,.82),rgba(14,6,28,.76)); --ax-header-bg:rgba(3,10,22,.72); --ax-nav-bg:rgba(2,7,17,.68); --ax-card-bg:rgba(10,22,40,.58); --ax-panel:rgba(5,15,29,.72); --ax-panel-soft:rgba(15,30,50,.62); --ax-text:#f8fbff; --ax-muted:#c9d8ea; --ax-line:rgba(102,232,255,.24); --ax-line-strong:rgba(102,232,255,.58); --ax-cyan:#66e8ff; --ax-blue:#5890ff; --ax-violet:#c779ff; --ax-gold:#ffe187; backdrop-filter:blur(18px) saturate(145%); -webkit-backdrop-filter:blur(18px) saturate(145%); }
-  #aurelix-ui[data-theme="spectralGlass"].ax-effects-off { background:linear-gradient(145deg,rgba(2,8,18,.97),rgba(14,6,28,.95)); backdrop-filter:none; -webkit-backdrop-filter:none; }
-  #aurelix-ui[data-theme="neonNoir"] { --ax-root-bg:radial-gradient(circle at 82% 12%,rgba(0,245,255,.13),transparent 35%),linear-gradient(145deg,#020305,#090b10); --ax-header-bg:#05070a; --ax-nav-bg:#020305; --ax-card-bg:#0c1118; --ax-panel:#070a0f; --ax-panel-soft:#101721; --ax-text:#fff; --ax-muted:#d1d9e5; --ax-line:rgba(0,245,255,.2); --ax-line-strong:rgba(0,245,255,.55); --ax-cyan:#00f5ff; --ax-blue:#448aff; --ax-violet:#d946ef; --ax-gold:#f8ff72; }
-  #aurelix-ui[data-theme="deepOcean"] { --ax-root-bg:radial-gradient(circle at 15% 90%,rgba(0,214,190,.16),transparent 42%),linear-gradient(145deg,#001018,#001f2b); --ax-header-bg:#00131d; --ax-nav-bg:#000c13; --ax-card-bg:#062735; --ax-panel:#031b25; --ax-panel-soft:#092f3e; --ax-text:#f5ffff; --ax-muted:#bfe2e5; --ax-line:rgba(71,255,226,.2); --ax-line-strong:rgba(71,255,226,.52); --ax-cyan:#47ffe2; --ax-blue:#22b8ff; --ax-violet:#8b9cff; --ax-gold:#fff08a; }
-  #aurelix-ui[data-theme="bloodMoon"] { --ax-root-bg:radial-gradient(circle at 82% 18%,rgba(255,45,85,.2),transparent 34%),linear-gradient(145deg,#120207,#260611); --ax-header-bg:#19030a; --ax-nav-bg:#0c0105; --ax-card-bg:#310a16; --ax-panel:#1d050d; --ax-panel-soft:#390d1b; --ax-text:#fff9fb; --ax-muted:#f0c8d2; --ax-line:rgba(255,82,119,.24); --ax-line-strong:rgba(255,82,119,.58); --ax-cyan:#ff5277; --ax-blue:#ff8a45; --ax-violet:#e85dff; --ax-gold:#ffd166; }
-  #aurelix-ui[data-theme="ultraviolet"] { --ax-root-bg:radial-gradient(circle at 20% 15%,rgba(124,58,237,.24),transparent 38%),linear-gradient(145deg,#080312,#17052b); --ax-header-bg:#10051f; --ax-nav-bg:#08020f; --ax-card-bg:#260c40; --ax-panel:#160727; --ax-panel-soft:#30104e; --ax-text:#fff; --ax-muted:#ddccf3; --ax-line:rgba(191,122,255,.25); --ax-line-strong:rgba(191,122,255,.6); --ax-cyan:#c77dff; --ax-blue:#7c7cff; --ax-violet:#ff4fd8; --ax-gold:#ffe66d; }
+  #aurelix-ui[data-theme="aurora"] { --ax-root-bg: radial-gradient(circle at 15% 15%,rgba(0,245,212,.28),transparent 40%), radial-gradient(circle at 85% 80%,rgba(168,85,247,.26),transparent 44%), linear-gradient(155deg,#02151a,#100626); --ax-header-bg:rgba(4,22,29,.98); --ax-nav-bg:rgba(5,12,26,.98); --ax-card-bg:rgba(10,36,46,.82); --ax-panel:#041920; --ax-panel-soft:#0d2f3b; --ax-text:#f3fffd; --ax-muted:#9ef2e4; --ax-line:rgba(0,245,212,.34); --ax-line-strong:rgba(0,245,212,.72); --ax-cyan:#00f5d4; --ax-blue:#7c3aed; --ax-violet:#d946ef; --ax-gold:#ffea54; }
+  #aurelix-ui[data-theme="solarFlare"] { --ax-root-bg: radial-gradient(circle at 82% 12%,rgba(255,196,0,.30),transparent 38%), radial-gradient(circle at 12% 88%,rgba(255,42,42,.24),transparent 42%), linear-gradient(155deg,#260802,#0c0201); --ax-header-bg:rgba(36,9,3,.98); --ax-nav-bg:rgba(22,5,2,.98); --ax-card-bg:rgba(58,16,5,.82); --ax-panel:#240802; --ax-panel-soft:#3d1205; --ax-text:#fffaf0; --ax-muted:#ffd099; --ax-line:rgba(255,145,0,.36); --ax-line-strong:rgba(255,145,0,.76); --ax-cyan:#ff9100; --ax-blue:#ff2a2a; --ax-violet:#ff006a; --ax-gold:#ffe600; }
+  #aurelix-ui[data-theme="obsidianGold"] { --ax-root-bg: radial-gradient(circle at 50% -10%,rgba(255,208,0,.24),transparent 44%), linear-gradient(155deg,#121008,#020202); --ax-header-bg:rgba(16,14,8,.98); --ax-nav-bg:rgba(8,7,4,.98); --ax-card-bg:rgba(36,30,14,.84); --ax-panel:#121008; --ax-panel-soft:#26200d; --ax-text:#fffdf2; --ax-muted:#f0dca0; --ax-line:rgba(255,204,0,.34); --ax-line-strong:rgba(255,204,0,.74); --ax-cyan:#ffcc00; --ax-blue:#ff9500; --ax-violet:#ffd966; --ax-gold:#fff078; }
+  #aurelix-ui[data-theme="sakuraNight"] { --ax-root-bg: radial-gradient(circle at 80% 18%,rgba(255,92,184,.28),transparent 40%), radial-gradient(circle at 18% 82%,rgba(110,123,255,.24),transparent 44%), linear-gradient(155deg,#1f071c,#080412); --ax-header-bg:rgba(30,8,27,.98); --ax-nav-bg:rgba(18,5,19,.98); --ax-card-bg:rgba(50,14,45,.82); --ax-panel:#1e061b; --ax-panel-soft:#340d2f; --ax-text:#fff5fb; --ax-muted:#ffbee6; --ax-line:rgba(255,92,184,.34); --ax-line-strong:rgba(255,92,184,.72); --ax-cyan:#ff5cb8; --ax-blue:#6e7bff; --ax-violet:#f042ff; --ax-gold:#ffd6f0; }
+  #aurelix-ui[data-theme="pitchBlack"] { --ax-root-bg:linear-gradient(155deg,#000,#06070a); --ax-header-bg:#040507; --ax-nav-bg:#020203; --ax-card-bg:#0d0f14; --ax-panel:#06070a; --ax-panel-soft:#11141c; --ax-text:#fff; --ax-muted:#d8e2f0; --ax-line:rgba(0,229,255,.28); --ax-line-strong:rgba(0,229,255,.62); --ax-cyan:#00f0ff; --ax-blue:#3d8bff; --ax-violet:#c46bff; --ax-gold:#ffe838; }
+  #aurelix-ui[data-theme="toxicMatrix"] { --ax-root-bg:linear-gradient(155deg,#010a03,#041707); --ax-header-bg:#020d04; --ax-nav-bg:#010702; --ax-card-bg:#081f0b; --ax-panel:#041206; --ax-panel-soft:#0b2610; --ax-text:#f2fff4; --ax-muted:#a8f0b5; --ax-line:rgba(57,255,20,.32); --ax-line-strong:rgba(57,255,20,.68); --ax-cyan:#39ff14; --ax-blue:#00ff88; --ax-violet:#b4ff00; --ax-gold:#eeff41; }
+  #aurelix-ui[data-theme="inferno"] { --ax-root-bg:linear-gradient(155deg,#180100,#2b0400); --ax-header-bg:#1a0200; --ax-nav-bg:#0e0100; --ax-card-bg:#2e0803; --ax-panel:#1c0300; --ax-panel-soft:#340903; --ax-text:#fff8f5; --ax-muted:#ffc4b0; --ax-line:rgba(255,102,0,.36); --ax-line-strong:rgba(255,102,0,.74); --ax-cyan:#ff6600; --ax-blue:#ff1e00; --ax-violet:#ff006e; --ax-gold:#ffea00; }
+  #aurelix-ui[data-theme="spectralGlass"] { --ax-root-bg:linear-gradient(155deg,rgba(2,10,24,.82),rgba(16,5,34,.78)); --ax-header-bg:rgba(3,12,28,.82); --ax-nav-bg:rgba(2,8,20,.78); --ax-card-bg:rgba(10,24,46,.72); --ax-panel:rgba(5,16,34,.82); --ax-panel-soft:rgba(14,32,58,.74); --ax-text:#f8fbff; --ax-muted:#c4dcf5; --ax-line:rgba(82,235,255,.36); --ax-line-strong:rgba(82,235,255,.72); --ax-cyan:#52ebff; --ax-blue:#4287ff; --ax-violet:#cf66ff; --ax-gold:#ffe46b; backdrop-filter:blur(20px) saturate(180%); -webkit-backdrop-filter:blur(20px) saturate(180%); }
+  #aurelix-ui[data-theme="spectralGlass"].ax-effects-off { background:linear-gradient(155deg,rgba(2,8,18,.97),rgba(14,6,28,.95)); backdrop-filter:none; -webkit-backdrop-filter:none; }
+  #aurelix-ui[data-theme="neonNoir"] { --ax-root-bg:radial-gradient(circle at 82% 12%,rgba(0,245,255,.20),transparent 38%),linear-gradient(155deg,#020306,#090d14); --ax-header-bg:#04060a; --ax-nav-bg:#020305; --ax-card-bg:#0c121b; --ax-panel:#060a0f; --ax-panel-soft:#101926; --ax-text:#fff; --ax-muted:#c8d8ed; --ax-line:rgba(0,245,255,.32); --ax-line-strong:rgba(0,245,255,.72); --ax-cyan:#00f5ff; --ax-blue:#2979ff; --ax-violet:#e040fb; --ax-gold:#f8ff52; }
+  #aurelix-ui[data-theme="deepOcean"] { --ax-root-bg:radial-gradient(circle at 15% 90%,rgba(0,255,213,.22),transparent 42%),linear-gradient(155deg,#00101a,#002436); --ax-header-bg:#001420; --ax-nav-bg:#000c14; --ax-card-bg:#04293b; --ax-panel:#021c29; --ax-panel-soft:#073347; --ax-text:#f2ffff; --ax-muted:#a6e8ed; --ax-line:rgba(46,255,224,.32); --ax-line-strong:rgba(46,255,224,.70); --ax-cyan:#2effe0; --ax-blue:#00b0ff; --ax-violet:#7c8eff; --ax-gold:#fff066; }
+  #aurelix-ui[data-theme="bloodMoon"] { --ax-root-bg:radial-gradient(circle at 82% 18%,rgba(255,36,84,.28),transparent 38%),linear-gradient(155deg,#140107,#2b0512); --ax-header-bg:#1a0209; --ax-nav-bg:#0e0105; --ax-card-bg:#330715; --ax-panel:#1f030c; --ax-panel-soft:#3d0a1a; --ax-text:#fff7f9; --ax-muted:#f5b8c7; --ax-line:rgba(255,56,102,.36); --ax-line-strong:rgba(255,56,102,.74); --ax-cyan:#ff3866; --ax-blue:#ff7b29; --ax-violet:#ef47ff; --ax-gold:#ffd043; }
+  #aurelix-ui[data-theme="ultraviolet"] { --ax-root-bg:radial-gradient(circle at 20% 15%,rgba(147,51,234,.32),transparent 40%),linear-gradient(155deg,#090216,#1b0433); --ax-header-bg:#120424; --ax-nav-bg:#090212; --ax-card-bg:#280948; --ax-panel:#18052c; --ax-panel-soft:#340c5c; --ax-text:#fff; --ax-muted:#dfbefa; --ax-line:rgba(204,112,255,.36); --ax-line-strong:rgba(204,112,255,.74); --ax-cyan:#cc70ff; --ax-blue:#6c6cff; --ax-violet:#ff38d4; --ax-gold:#ffe44d; }
+  #aurelix-ui[data-theme="poison"] { --ax-root-bg:radial-gradient(circle at 18% 15%,rgba(57,255,20,.22),transparent 40%),radial-gradient(circle at 84% 85%,rgba(232,121,249,.18),transparent 44%),linear-gradient(160deg,#0b160d 0%,#050906 55%,#0e1017 100%); --ax-header-bg:linear-gradient(95deg,#102615 0%,#09130c 60%,#1c0f22 100%); --ax-nav-bg:#071109; --ax-card-bg:rgba(14,28,17,.88); --ax-panel:#09120b; --ax-panel-soft:#142819; --ax-text:#f0fff4; --ax-muted:#9ce6b0; --ax-line:rgba(57,255,20,.38); --ax-line-strong:rgba(57,255,20,.78); --ax-cyan:#39ff14; --ax-blue:#00f5a0; --ax-violet:#e879f9; --ax-gold:#b4ff00; --ax-green:#39ff14; --ax-red:#ff2a5f; }
 
   /* Structure */
-  #aurelix-ui .ax-shell { position: relative; width: 100%; height: 100%; display: grid; grid-template-rows: auto auto 1fr auto; min-height: 0; }
-  #aurelix-ui .ax-header { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px; min-height: 64px; padding: 12px 20px; border-bottom: 1px solid var(--ax-line); background: var(--ax-header-bg); cursor: move; user-select: none; }
+  #aurelix-ui .ax-shell {
+    position: relative; z-index: 2; width: 100%; height: 100%; display: grid; grid-template-rows: auto auto 1fr auto; min-height: 0;
+    background: var(--ax-root-bg);
+    clip-path: polygon(
+      20px 0%,
+      calc(100% - 11px) 0%,
+      100% 11px,
+      100% calc(100% - 20px),
+      calc(100% - 20px) 100%,
+      11px 100%,
+      0% calc(100% - 11px),
+      0% 20px
+    );
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,0.14), inset 0 0 12px color-mix(in srgb, var(--ax-cyan) 6%, transparent);
+    overflow: hidden;
+  }
+  #aurelix-ui .ax-header { position: relative; z-index: 20; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px; min-height: 64px; padding: 12px 20px 12px 24px; border-bottom: 1.5px solid var(--ax-line); background: var(--ax-header-bg); cursor: move; user-select: none; }
 
   /* Animated Brand Typography */
-  #aurelix-ui .ax-brand { display: flex; align-items: baseline; gap: 10px; }
+  #aurelix-ui .ax-brand { display: flex; align-items: center; gap: 10px; }
+  #aurelix-ui .ax-brand-icon { width: 34px; height: 34px; flex-shrink: 0; filter: drop-shadow(0 0 4px color-mix(in srgb, var(--ax-cyan) 32%, transparent)); }
   #aurelix-ui .ax-brand-main {
     font-family: "Cinzel", serif; font-size: calc(22px * var(--ax-scale)); font-weight: 700; color: #fff; letter-spacing: 0.05em; text-transform: uppercase;
     background: linear-gradient(90deg, #fff, var(--ax-cyan), var(--ax-gold), #fff);
@@ -9224,20 +9330,20 @@ async function aurelixGetUpdateStatus(force = false) {
   #aurelix-ui .ax-save-btn.failed { border-color: var(--ax-red); color: var(--ax-red); }
 
   /* Navigation - Mobile-optimized Horizontal Scroll */
-  #aurelix-ui .ax-nav { display: flex; overflow-x: auto; -webkit-overflow-scrolling: touch; border-bottom: 1px solid var(--ax-line); background: var(--ax-nav-bg); scrollbar-width: none; }
+  #aurelix-ui .ax-nav { position: relative; z-index: 20; display: flex; overflow-x: auto; -webkit-overflow-scrolling: touch; border-bottom: 1px solid var(--ax-line); background: var(--ax-nav-bg); scrollbar-width: none; }
   #aurelix-ui .ax-nav::-webkit-scrollbar { display: none; }
   #aurelix-ui .ax-nav-btn { flex: 1 0 auto; min-height: 48px; padding: 0 20px; border: 0; border-right: 1px solid var(--ax-line); background: transparent; color: var(--ax-muted); cursor: pointer; font-family: inherit; font-size: calc(13px * var(--ax-scale)); font-weight: 600; transition: all 0.15s; }
   #aurelix-ui .ax-nav-btn:hover { color: #fff; background: rgba(255,255,255,0.03); }
   #aurelix-ui .ax-nav-btn.active { color: var(--ax-cyan); background: rgba(255,255,255,0.05); box-shadow: inset 0 -2px 0 var(--ax-cyan); }
 
   /* Main Layout */
-  #aurelix-ui .ax-content { padding: 20px; overflow-y: auto; }
+  #aurelix-ui .ax-content { position: relative; z-index: 1; min-height: 0; padding: 20px; overflow-y: auto; overscroll-behavior: contain; }
   #aurelix-ui .ax-view { display: none; }
   #aurelix-ui .ax-view.active { display: block; animation: fadeIn 0.2s ease-out; }
   @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 
   /* Cards */
-  #aurelix-ui .ax-card { border: 1px solid var(--ax-line); border-radius: 8px; background: var(--ax-card-bg); overflow: hidden; margin-bottom: 16px; }
+  #aurelix-ui .ax-card { border: 1px solid var(--ax-line); border-radius: 14px 4px 14px 4px; background: var(--ax-card-bg); overflow: hidden; margin-bottom: 16px; box-shadow: 0 8px 24px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.06); }
   #aurelix-ui .ax-card-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--ax-line); background: rgba(0,0,0,0.25); }
   #aurelix-ui .ax-card-head h3 { margin: 0; font-size: calc(14px * var(--ax-scale)); font-weight: 600; color: #fff; display: flex; align-items: center; gap: 6px; }
   #aurelix-ui .ax-card-pad { padding: 16px; }
@@ -9530,7 +9636,14 @@ async function aurelixGetUpdateStatus(force = false) {
   /* Target group styles (now scoped inside detail panel) */
   #aurelix-ui .ax-target-group { margin-bottom: 18px; }
   #aurelix-ui .ax-target-parent { font-size: calc(13px * var(--ax-scale)); font-weight: 700; color: var(--ax-cyan); padding: 8px 0 6px; border-bottom: 1px solid var(--ax-line); margin-bottom: 10px; }
-  #aurelix-ui .ax-target-stage { font-size: calc(11px * var(--ax-scale)); font-weight: 700; color: var(--ax-muted); text-transform: uppercase; letter-spacing: 0.06em; padding: 6px 0 4px; margin-top: 6px; }
+  #aurelix-ui .ax-target-stage { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: calc(11px * var(--ax-scale)); font-weight: 700; color: var(--ax-muted); text-transform: uppercase; letter-spacing: 0.06em; padding: 6px 0 6px; margin-top: 8px; }
+  #aurelix-ui .ax-wave-select-all-btn { padding: 4px 10px; border-radius: 8px 3px 8px 3px; border: 1px solid color-mix(in srgb, var(--ax-cyan) 48%, transparent); background: color-mix(in srgb, var(--ax-cyan) 12%, rgba(0,0,0,0.35)); color: var(--ax-cyan); font-family: inherit; font-size: calc(11px * var(--ax-scale)); font-weight: 700; cursor: pointer; text-transform: none; letter-spacing: 0.02em; transition: all 0.15s ease; }
+  #aurelix-ui .ax-wave-select-all-btn:hover { background: color-mix(in srgb, var(--ax-cyan) 24%, rgba(0,0,0,0.45)); color: #fff; }
+  #aurelix-ui .ax-summary-open-btn { width: 34px; height: 34px; padding: 0; border-radius: 9px 3px 9px 3px; border: 1.5px solid color-mix(in srgb, var(--ax-cyan) 50%, transparent); background: linear-gradient(135deg, color-mix(in srgb, var(--ax-cyan) 18%, var(--ax-panel-soft)), color-mix(in srgb, var(--ax-violet) 16%, var(--ax-panel))); color: #fff; font-size: 16px; cursor: pointer; display: inline-grid; place-items: center; transition: all 0.16s ease; }
+  #aurelix-ui .ax-summary-open-btn:hover { border-color: var(--ax-cyan); transform: translateY(-1px); box-shadow: 0 0 14px color-mix(in srgb, var(--ax-cyan) 34%, transparent); }
+  #aurelix-ui .ax-summary-modal { position: absolute; inset: 0; z-index: 60; display: none; align-items: center; justify-content: center; padding: 16px; background: rgba(2, 6, 14, 0.72); backdrop-filter: blur(6px); }
+  #aurelix-ui .ax-summary-modal.open { display: flex; animation: fadeIn 0.16s ease-out; }
+  #aurelix-ui .ax-summary-modal-card { width: min(440px, 100%); max-height: 88%; overflow-y: auto; border-radius: 14px 4px 14px 4px; border: 1.5px solid var(--ax-cyan); background: var(--ax-panel); box-shadow: 0 22px 54px rgba(0,0,0,0.78), 0 0 24px color-mix(in srgb, var(--ax-cyan) 24%, transparent); }
   #aurelix-ui .ax-target-stage-list { display: flex; flex-direction: column; gap: 6px; }
 
   .ax-num, .ax-search, #aurelix-ui .ax-select, #aurelix-ui .ax-range { width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--ax-line); background: rgba(0,0,0,0.3); color: #fff; font-family: inherit; font-size: calc(13px * var(--ax-scale)); min-height: 42px; outline: none; transition: border-color 0.2s; }
@@ -9539,9 +9652,24 @@ async function aurelixGetUpdateStatus(force = false) {
   #aurelix-ui .ax-select option { background: #100719; color: #f8fafc; font-weight: 600; }
   #aurelix-ui .ax-select option:checked { background: #38bdf8; color: #061018; }
 
-  #aurelix-ui .ax-choice-btn { padding: 10px 16px; border-radius: 6px; border: 1px solid var(--ax-line); background: rgba(0,0,0,0.2); color: var(--ax-muted); font-family: inherit; font-weight: 600; cursor: pointer; transition: all 0.2s; min-height: 42px; }
-  #aurelix-ui .ax-choice-btn:hover { background: rgba(255,255,255,0.05); }
-  #aurelix-ui .ax-choice-btn.active { background: rgba(255,255,255,0.08); border-color: var(--ax-cyan); color: var(--ax-cyan); }
+  #aurelix-ui .ax-choice-btn {
+    padding: 11px 16px; border-radius: 10px 3px 10px 3px;
+    border: 1.5px solid color-mix(in srgb, var(--ax-cyan) 35%, var(--ax-line));
+    background: linear-gradient(160deg, color-mix(in srgb, var(--ax-panel-soft) 88%, var(--ax-cyan) 12%), var(--ax-panel));
+    color: var(--ax-text); font-family: inherit; font-size: calc(13px * var(--ax-scale)); font-weight: 700;
+    cursor: pointer; transition: all 0.18s ease; min-height: 44px;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.34), inset 0 1px 0 rgba(255,255,255,0.1);
+  }
+  #aurelix-ui .ax-choice-btn:hover {
+    border-color: var(--ax-cyan);
+    background: linear-gradient(160deg, color-mix(in srgb, var(--ax-cyan) 22%, var(--ax-panel-soft)), var(--ax-panel));
+    transform: translateY(-1px);
+  }
+  #aurelix-ui .ax-choice-btn.active {
+    background: linear-gradient(135deg, color-mix(in srgb, var(--ax-cyan) 34%, var(--ax-panel-soft)), color-mix(in srgb, var(--ax-blue) 30%, var(--ax-panel)));
+    border-color: var(--ax-cyan); color: #fff;
+    box-shadow: 0 0 8px color-mix(in srgb, var(--ax-cyan) 18%, transparent), inset 0 1px 0 rgba(255,255,255,0.22);
+  }
 
   /* THE TOGGLE */
   #aurelix-ui .ax-setting-row { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
@@ -9549,16 +9677,16 @@ async function aurelixGetUpdateStatus(force = false) {
   #aurelix-ui .ax-setting-copy strong { display: block; font-size: calc(14px * var(--ax-scale)); color: #fff; }
   #aurelix-ui .ax-setting-copy small { display: block; font-size: calc(12px * var(--ax-scale)); color: var(--ax-muted); margin-top: 4px; }
 
-  #aurelix-ui .ax-toggle { width: 44px; height: 24px; border-radius: 12px; background: rgba(255,255,255,0.1); position: relative; cursor: pointer; border: 1px solid rgba(255,255,255,0.1); transition: background 0.2s ease; }
-  #aurelix-ui .ax-toggle::after { content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px; border-radius: 50%; background: #fff; transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1); }
-  #aurelix-ui .ax-toggle.on { background: var(--ax-cyan); border-color: var(--ax-cyan); }
-  #aurelix-ui .ax-toggle.on::after { transform: translateX(20px); }
+  #aurelix-ui .ax-toggle { width: 44px; height: 24px; border-radius: 999px; background: color-mix(in srgb, var(--ax-panel-soft) 72%, var(--ax-cyan) 18%); position: relative; cursor: pointer; border: 1.5px solid color-mix(in srgb, var(--ax-cyan) 42%, transparent); box-shadow: inset 0 1px 2px rgba(0,0,0,0.35); transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease; }
+  #aurelix-ui .ax-toggle::after { content: ""; position: absolute; width: 17px; height: 17px; left: 2px; top: 2px; border-radius: 50%; background: color-mix(in srgb, var(--ax-text) 88%, var(--ax-cyan) 12%); transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), background 0.2s ease; }
+  #aurelix-ui .ax-toggle.on { background: linear-gradient(135deg, var(--ax-cyan), var(--ax-blue)); border-color: var(--ax-cyan); box-shadow: 0 0 6px color-mix(in srgb, var(--ax-cyan) 24%, transparent); }
+  #aurelix-ui .ax-toggle.on::after { transform: translateX(20px); background: #fff; }
 
   /* Complex Rows */
   #aurelix-ui .ax-target-row, #aurelix-ui .ax-potion-row, #aurelix-ui .ax-skill-row, #aurelix-ui .ax-assignment-row { display: grid; gap: 12px; align-items: center; padding: 12px; border: 1px solid var(--ax-line); border-radius: 8px; background: rgba(0,0,0,0.2); margin-bottom: 8px; transition: border-color 0.2s; }
-  #aurelix-ui .ax-target-row { grid-template-columns: 24px minmax(0,1fr) 140px 240px; }
+  #aurelix-ui .ax-target-row { grid-template-columns: 44px minmax(0,1fr) 140px 240px; }
   #aurelix-ui .ax-potion-row { grid-template-columns: minmax(0,1fr) 120px 100px; }
-  #aurelix-ui .ax-skill-row { grid-template-columns: 42px minmax(0,1fr) auto; }
+  #aurelix-ui .ax-skill-row { grid-template-columns: 48px minmax(0,1fr) auto; }
   #aurelix-ui .ax-assignment-row { grid-template-columns: minmax(180px,1fr) minmax(150px,0.75fr) minmax(150px,0.75fr); }
   #aurelix-ui .ax-assignment-row > div { min-width: 0; }
   #aurelix-ui .ax-assignment-row strong { display: block; color: #fff; font-size: calc(13px * var(--ax-scale)); font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
@@ -9568,7 +9696,28 @@ async function aurelixGetUpdateStatus(force = false) {
   /* ax-preset-card active legacy removed */
 
   #aurelix-ui .ax-target-row.is-selected { border-color: var(--ax-cyan); background: rgba(56, 189, 248, 0.05); }
-  #aurelix-ui .ax-target-check, #aurelix-ui .ax-skill-check { width: 18px; height: 18px; cursor: pointer; accent-color: var(--ax-cyan); }
+  #aurelix-ui .ax-target-check, #aurelix-ui .ax-skill-check, #aurelix-ui .ax-modal-monster-check, #aurelix-ui input[type="checkbox"] {
+    -webkit-appearance: none !important; appearance: none !important;
+    position: relative; width: 40px !important; height: 22px !important; flex-shrink: 0; margin: 0;
+    border-radius: 999px !important; border: 1.5px solid color-mix(in srgb, var(--ax-cyan) 42%, transparent) !important;
+    background: color-mix(in srgb, var(--ax-panel-soft) 72%, var(--ax-cyan) 18%) !important;
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.35) !important;
+    cursor: pointer;
+    transition: background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+  }
+  #aurelix-ui .ax-target-check::after, #aurelix-ui .ax-skill-check::after, #aurelix-ui .ax-modal-monster-check::after, #aurelix-ui input[type="checkbox"]::after {
+    content: ""; position: absolute; left: 2px; top: 2px; width: 15px; height: 15px;
+    border-radius: 50%; background: color-mix(in srgb, var(--ax-text) 88%, var(--ax-cyan) 12%);
+    transition: transform 0.18s cubic-bezier(0.4, 0, 0.2, 1), background 0.18s ease;
+  }
+  #aurelix-ui .ax-target-check:checked, #aurelix-ui .ax-skill-check:checked, #aurelix-ui .ax-modal-monster-check:checked, #aurelix-ui input[type="checkbox"]:checked {
+    background: linear-gradient(135deg, var(--ax-cyan), var(--ax-blue)) !important;
+    border-color: var(--ax-cyan) !important;
+    box-shadow: 0 0 6px color-mix(in srgb, var(--ax-cyan) 24%, transparent) !important;
+  }
+  #aurelix-ui .ax-target-check:checked::after, #aurelix-ui .ax-skill-check:checked::after, #aurelix-ui .ax-modal-monster-check:checked::after, #aurelix-ui input[type="checkbox"]:checked::after {
+    transform: translateX(18px); background: #fff;
+  }
 
   #aurelix-ui .ax-target-row strong, #aurelix-ui .ax-potion-name strong { display: block; color: #fff; font-size: calc(14px * var(--ax-scale)); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #aurelix-ui .ax-target-row small, #aurelix-ui .ax-potion-name small { display: block; color: var(--ax-muted); font-size: calc(11px * var(--ax-scale)); margin-top: 4px; }
@@ -9621,10 +9770,24 @@ async function aurelixGetUpdateStatus(force = false) {
 
   /* Logs */
   #aurelix-ui .ax-logs { height: 430px; overflow-y: auto; background: rgba(0,0,0,0.4); border: 1px solid var(--ax-line); border-radius: 8px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: calc(12px * var(--ax-scale)); }
-  #aurelix-ui .ax-log-line { display: grid; grid-template-columns: 75px 85px 1fr; gap: 12px; padding: 4px 8px; border-bottom: 1px solid rgba(255,255,255,0.05); }
-  #aurelix-ui .ax-log-time { color: var(--ax-muted); }
-  #aurelix-ui .ax-log-type { font-weight: 700; text-transform: uppercase; }
-  #aurelix-ui .ax-log-system { color: var(--ax-cyan); } #aurelix-ui .ax-log-error { color: var(--ax-red); } #aurelix-ui .ax-log-warning { color: var(--ax-orange); } #aurelix-ui .ax-log-success, #aurelix-ui .ax-log-start { color: var(--ax-green); } #aurelix-ui .ax-log-attack { color: var(--ax-gold); }
+  #aurelix-ui .ax-log-line { display: grid; grid-template-columns: 75px 95px 1fr; gap: 12px; padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); border-left: 3px solid transparent; border-radius: 4px; margin-bottom: 2px; }
+  #aurelix-ui .ax-log-time { color: var(--ax-muted); opacity: 0.85; }
+  #aurelix-ui .ax-log-type { font-weight: 800; text-transform: uppercase; letter-spacing: 0.03em; }
+  #aurelix-ui .ax-log-system { color: var(--ax-cyan); } #aurelix-ui .ax-log-row-system { border-left-color: var(--ax-cyan); }
+  #aurelix-ui .ax-log-error { color: #ff3864; } #aurelix-ui .ax-log-row-error { border-left-color: #ff3864; background: rgba(255,56,100,0.09); } #aurelix-ui .ax-log-row-error .ax-log-message { color: #ff7a98; }
+  #aurelix-ui .ax-log-warning { color: #f59e0b; } #aurelix-ui .ax-log-row-warning { border-left-color: #f59e0b; background: rgba(245,158,11,0.07); } #aurelix-ui .ax-log-row-warning .ax-log-message { color: #fcd34d; }
+  #aurelix-ui .ax-log-success, #aurelix-ui .ax-log-start, #aurelix-ui .ax-log-done { color: #22c55e; }
+  #aurelix-ui .ax-log-row-success, #aurelix-ui .ax-log-row-start, #aurelix-ui .ax-log-row-done { border-left-color: #22c55e; background: rgba(34,197,94,0.06); } #aurelix-ui .ax-log-row-done .ax-log-message, #aurelix-ui .ax-log-row-success .ax-log-message { color: #86efac; }
+  #aurelix-ui .ax-log-mark { color: #39ff14; } #aurelix-ui .ax-log-row-mark { border-left-color: #39ff14; background: rgba(57,255,20,0.07); } #aurelix-ui .ax-log-row-mark .ax-log-message { color: #8aff75; }
+  #aurelix-ui .ax-log-attack, #aurelix-ui .ax-log-combat { color: #fb923c; } #aurelix-ui .ax-log-row-combat, #aurelix-ui .ax-log-row-attack { border-left-color: #fb923c; background: rgba(251,146,60,0.06); } #aurelix-ui .ax-log-row-combat .ax-log-message, #aurelix-ui .ax-log-row-attack .ax-log-message { color: #fdba74; }
+  #aurelix-ui .ax-log-skill { color: #facc15; } #aurelix-ui .ax-log-row-skill { border-left-color: #facc15; background: rgba(250,204,21,0.06); } #aurelix-ui .ax-log-row-skill .ax-log-message { color: #fde047; }
+  #aurelix-ui .ax-log-hp { color: #f472b6; } #aurelix-ui .ax-log-row-hp { border-left-color: #f472b6; background: rgba(244,114,182,0.07); } #aurelix-ui .ax-log-row-hp .ax-log-message { color: #f9a8d4; }
+  #aurelix-ui .ax-log-mana { color: #3b82f6; } #aurelix-ui .ax-log-row-mana { border-left-color: #3b82f6; background: rgba(59,130,246,0.08); } #aurelix-ui .ax-log-row-mana .ax-log-message { color: #93c5fd; }
+  #aurelix-ui .ax-log-phase { color: #ffffff; } #aurelix-ui .ax-log-row-phase { border-left-color: #ffffff; background: rgba(255,255,255,0.05); } #aurelix-ui .ax-log-row-phase .ax-log-message { color: #ffffff; }
+  #aurelix-ui .ax-log-target { color: #22d3ee; } #aurelix-ui .ax-log-row-target { border-left-color: #22d3ee; } #aurelix-ui .ax-log-row-target .ax-log-message { color: #a5f3fc; }
+  #aurelix-ui .ax-log-loot { color: #b4ff00; } #aurelix-ui .ax-log-row-loot { border-left-color: #b4ff00; background: rgba(180,255,0,0.06); } #aurelix-ui .ax-log-row-loot .ax-log-message { color: #d9f99d; }
+  #aurelix-ui .ax-log-stamina { color: #38bdf8; } #aurelix-ui .ax-log-row-stamina { border-left-color: #38bdf8; } #aurelix-ui .ax-log-row-stamina .ax-log-message { color: #bae6fd; }
+  #aurelix-ui .ax-log-scan { color: #2dd4bf; } #aurelix-ui .ax-log-row-scan { border-left-color: #2dd4bf; } #aurelix-ui .ax-log-row-scan .ax-log-message { color: #99f6e4; }
 
   /* Theme Swatches */
   #aurelix-ui .ax-theme[data-theme="crimsonCore"] { background: linear-gradient(120deg,#1a0304,#ff3027,#ff8b2d,#ffd148); }
@@ -9648,7 +9811,8 @@ async function aurelixGetUpdateStatus(force = false) {
   #aurelix-ui .ax-theme[data-theme="neonNoir"] { background:linear-gradient(120deg,#020305,#00f5ff,#d946ef,#f8ff72); }
   #aurelix-ui .ax-theme[data-theme="deepOcean"] { background:linear-gradient(120deg,#001018,#00a9c7,#47ffe2,#8b9cff); }
   #aurelix-ui .ax-theme[data-theme="bloodMoon"] { background:linear-gradient(120deg,#120207,#ff295c,#e85dff,#ffd166); }
-  #aurelix-ui .ax-theme[data-theme="ultraviolet"] { background:linear-gradient(120deg,#080312,#7c3aed,#ff4fd8,#ffe66d); }
+  #aurelix-ui .ax-theme[data-theme="ultraviolet"] { background:linear-gradient(120deg,#090216,#7c3aed,#ff38d4,#ffe44d); }
+  #aurelix-ui .ax-theme[data-theme="poison"] { background:linear-gradient(120deg,#050906,#39ff14,#b4ff00,#e879f9); }
 
   /* Utilities */
   #aurelix-ui .ax-footer { padding: 12px 20px; border-top: 1px solid var(--ax-line); background: var(--ax-header-bg); display: flex; justify-content: space-between; color: var(--ax-muted); font-size: calc(12px * var(--ax-scale)); }
@@ -9679,38 +9843,38 @@ async function aurelixGetUpdateStatus(force = false) {
   @keyframes axRocketFlame { 0% { height:17px; width:11px; opacity:.82; } 100% { height:25px; width:15px; opacity:1; } }
 
 
-  /* ===== AURELIX v0.6 PREMIUM GAME CONTROL CONSOLE ===== */
+  /* ===== AURELIX v0.6 PREMIUM GAME CONTROL CONSOLE (CHAMFERED BIO-POD OVERRIDE) ===== */
   #aurelix-ui {
     --ax-console-edge: color-mix(in srgb, var(--ax-cyan) 48%, transparent);
     --ax-console-glow: color-mix(in srgb, var(--ax-violet) 32%, transparent);
     --ax-console-surface: var(--ax-card-bg, linear-gradient(145deg, rgba(18,27,43,.96), rgba(7,12,22,.98)));
-    border-radius:18px;
-    border:1px solid var(--ax-console-edge);
-    box-shadow:0 28px 80px rgba(0,0,0,.58),0 0 34px var(--ax-console-glow),inset 0 1px rgba(255,255,255,.07);
+    border-radius: 0 !important;
+    border: 0 !important;
   }
-  #aurelix-ui .ax-shell { background:radial-gradient(circle at 18% -10%,color-mix(in srgb,var(--ax-violet) 15%,transparent),transparent 34%),radial-gradient(circle at 88% 0%,color-mix(in srgb,var(--ax-cyan) 12%,transparent),transparent 30%); }
-  #aurelix-ui .ax-header { border-bottom:1px solid color-mix(in srgb,var(--ax-cyan) 24%,transparent); box-shadow:0 10px 30px rgba(0,0,0,.22); }
-  #aurelix-ui .ax-brand-main { letter-spacing:.12em; text-transform:uppercase; text-shadow:0 0 18px color-mix(in srgb,var(--ax-cyan) 50%,transparent); }
-  #aurelix-ui .ax-nav { padding:8px 10px; gap:6px; background:linear-gradient(180deg,rgba(5,10,19,.97),rgba(10,16,28,.94)); }
+  #aurelix-ui .ax-shell { background: var(--ax-root-bg) !important; }
+  #aurelix-ui .ax-header { border-bottom:1.5px solid color-mix(in srgb,var(--ax-cyan) 34%,transparent); box-shadow:0 10px 30px rgba(0,0,0,.28); }
+  #aurelix-ui .ax-brand-main { font-size: calc(23px * var(--ax-scale)); font-weight: 800; letter-spacing:.08em; text-transform:uppercase; text-shadow:0 0 18px color-mix(in srgb,var(--ax-cyan) 55%,transparent); }
+  #aurelix-ui .ax-nav { padding:8px 12px; gap:6px; background:var(--ax-nav-bg); border-bottom: 1px solid var(--ax-line); }
   #aurelix-ui .ax-nav-btn {
-    position:relative; overflow:hidden; border:1px solid transparent; border-radius:10px;
+    position:relative; overflow:hidden; border:1px solid transparent; border-radius:10px 3px 10px 3px; font-weight: 700;
     transition:transform .13s ease,box-shadow .16s ease,border-color .16s ease,background .16s ease,color .16s ease;
   }
-  #aurelix-ui .ax-nav-btn:hover { transform:translateY(-1px); border-color:color-mix(in srgb,var(--ax-cyan) 34%,transparent); background:color-mix(in srgb,var(--ax-cyan) 9%,transparent); }
+  #aurelix-ui .ax-nav-btn:hover { transform:translateY(-1px); border-color:color-mix(in srgb,var(--ax-cyan) 42%,transparent); background:color-mix(in srgb,var(--ax-cyan) 12%,transparent); }
   #aurelix-ui .ax-nav-btn:active { transform:translateY(1px) scale(.975); }
-  #aurelix-ui .ax-nav-btn.active { color:#fff; background:linear-gradient(135deg,color-mix(in srgb,var(--ax-violet) 32%,#101827),color-mix(in srgb,var(--ax-cyan) 22%,#101827)); border-color:color-mix(in srgb,var(--ax-cyan) 50%,transparent); box-shadow:inset 0 0 18px color-mix(in srgb,var(--ax-violet) 16%,transparent),0 0 16px color-mix(in srgb,var(--ax-cyan) 12%,transparent); }
+  #aurelix-ui .ax-nav-btn.active { color:#fff; background:linear-gradient(135deg,color-mix(in srgb,var(--ax-violet) 34%,#0d1520),color-mix(in srgb,var(--ax-cyan) 28%,#0d1520)); border-color:color-mix(in srgb,var(--ax-cyan) 65%,transparent); box-shadow:inset 0 0 18px color-mix(in srgb,var(--ax-violet) 20%,transparent),0 0 16px color-mix(in srgb,var(--ax-cyan) 18%,transparent); }
   #aurelix-ui button:not(.ax-nav-btn) {
-    position:relative; overflow:hidden;
+    position:relative; overflow:hidden; border-radius:10px 3px 10px 3px;
     transition:transform .12s ease,filter .15s ease,box-shadow .15s ease,border-color .15s ease;
   }
-  #aurelix-ui button:not(.ax-nav-btn):hover { filter:brightness(1.12) saturate(1.12); box-shadow:0 7px 20px rgba(0,0,0,.24),0 0 14px color-mix(in srgb,var(--ax-cyan) 14%,transparent); }
+  #aurelix-ui button:not(.ax-nav-btn):hover { filter:brightness(1.14) saturate(1.18); box-shadow:0 7px 20px rgba(0,0,0,.28),0 0 14px color-mix(in srgb,var(--ax-cyan) 18%,transparent); }
   #aurelix-ui button:not(.ax-nav-btn):active { transform:translateY(1px) scale(.965); filter:brightness(.94); }
-  #aurelix-ui .ax-engine-button { background:linear-gradient(135deg,#7c3aed,#2563eb 55%,#0891b2)!important; color:#fff!important; border:1px solid rgba(165,180,252,.65)!important; box-shadow:0 10px 26px rgba(37,99,235,.24),inset 0 1px rgba(255,255,255,.2); }
-  #aurelix-ui .ax-card { background:var(--ax-card-bg, var(--ax-console-surface)); border:1px solid rgba(148,163,184,.13); border-radius:14px; box-shadow:0 14px 32px rgba(0,0,0,.18),inset 0 1px rgba(255,255,255,.035); }
-  #aurelix-ui .ax-card:hover { border-color:color-mix(in srgb,var(--ax-cyan) 22%,rgba(148,163,184,.13)); }
-  #aurelix-ui .ax-card-head { background:linear-gradient(90deg,color-mix(in srgb,var(--ax-violet) 9%,transparent),transparent 55%,color-mix(in srgb,var(--ax-cyan) 6%,transparent)); }
+  #aurelix-ui .ax-engine-button { border-radius:10px 3px 10px 3px !important; background:linear-gradient(135deg,#7c3aed,#2563eb 55%,#0891b2)!important; color:#fff!important; border:1px solid rgba(165,180,252,.72)!important; box-shadow:0 10px 26px rgba(37,99,235,.28),inset 0 1px rgba(255,255,255,.22); font-weight:800; }
+  #aurelix-ui .ax-card { background:var(--ax-card-bg, var(--ax-console-surface)); border:1.5px solid var(--ax-line); border-radius:14px 4px 14px 4px !important; box-shadow:0 14px 32px rgba(0,0,0,.28),inset 0 1px rgba(255,255,255,.06); }
+  #aurelix-ui .ax-card:hover { border-color:color-mix(in srgb,var(--ax-cyan) 42%,var(--ax-line)); }
+  #aurelix-ui .ax-card-head { background:linear-gradient(90deg,color-mix(in srgb,var(--ax-violet) 12%,transparent),transparent 55%,color-mix(in srgb,var(--ax-cyan) 10%,transparent)); }
+  #aurelix-ui .ax-card-head h3 { font-size: calc(15px * var(--ax-scale)); font-weight: 800; letter-spacing: 0.02em; }
   #aurelix-ui .ax-premium-strip { display:grid; grid-template-columns:1.25fr .75fr; gap:12px; margin:0 0 14px; }
-  #aurelix-ui .ax-pipeline, #aurelix-ui .ax-health-console { background:linear-gradient(145deg,rgba(7,12,22,.94),rgba(18,27,43,.9)); border:1px solid rgba(148,163,184,.12); border-radius:12px; padding:12px 14px; }
+  #aurelix-ui .ax-pipeline, #aurelix-ui .ax-health-console { background:var(--ax-card-bg); border:1.5px solid var(--ax-line); border-radius:12px 4px 12px 4px; padding:12px 14px; }
   #aurelix-ui .ax-console-label { font-size:10px; letter-spacing:.16em; text-transform:uppercase; color:var(--ax-muted); margin-bottom:9px; font-weight:800; }
   #aurelix-ui .ax-pipeline-track { display:flex; align-items:center; gap:6px; overflow:auto; scrollbar-width:none; }
   #aurelix-ui .ax-pipe-node { display:flex; align-items:center; gap:6px; white-space:nowrap; font-size:10px; font-weight:800; letter-spacing:.06em; color:#64748b; }
@@ -10220,26 +10384,32 @@ async function aurelixGetUpdateStatus(force = false) {
      ASSIGNMENTS VIEW — PRESET CARDS & MONSTER PICKER MODAL
      ========================================================= */
   #aurelix-ui .ax-assign-tab-btn {
-    background: rgba(15, 23, 42, 0.65);
-    border: 1px solid rgba(99, 102, 241, 0.25);
-    color: #94a3b8;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1.5px solid var(--ax-line);
+    color: var(--ax-muted);
     font-weight: 700;
     font-size: calc(12px * var(--ax-scale));
-    padding: calc(6px * var(--ax-scale)) calc(14px * var(--ax-scale));
-    border-radius: 8px;
+    padding: calc(7px * var(--ax-scale)) calc(16px * var(--ax-scale));
+    border-radius: 10px 3px 10px 3px;
     cursor: pointer;
     transition: all 0.18s ease;
   }
   #aurelix-ui .ax-assign-tab-btn:hover {
-    color: #e2e8f0;
-    border-color: rgba(99, 102, 241, 0.5);
-    background: rgba(99, 102, 241, 0.15);
+    color: #fff;
+    border-color: var(--ax-cyan);
+    background: color-mix(in srgb, var(--ax-cyan) 14%, rgba(0,0,0,0.4));
   }
   #aurelix-ui .ax-assign-tab-btn.active {
-    background: linear-gradient(135deg, rgba(99, 102, 241, 0.35) 0%, rgba(79, 70, 229, 0.45) 100%);
-    border-color: #6366f1;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--ax-cyan) 28%, rgba(0,0,0,0.5)), color-mix(in srgb, var(--ax-violet) 26%, rgba(0,0,0,0.5)));
+    border-color: var(--ax-cyan);
     color: #ffffff;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 0 14px color-mix(in srgb, var(--ax-cyan) 26%, transparent);
+  }
+  #aurelix-ui .ax-preset-assignments .ax-preset-card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 255px), 1fr));
+    gap: 14px;
+    align-items: stretch;
   }
   #aurelix-ui .ax-assign-preset-card {
     cursor: pointer;
@@ -10247,14 +10417,15 @@ async function aurelixGetUpdateStatus(force = false) {
     user-select: none;
     position: relative;
     overflow: hidden;
-    border: 1px solid rgba(99, 102, 241, 0.25) !important;
-    background: linear-gradient(150deg, #121832 0%, #090e22 100%) !important;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
+    border-radius: 14px 4px 14px 4px !important;
+    border: 1.5px solid var(--ax-line) !important;
+    background: var(--ax-card-bg) !important;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255,255,255,0.06) !important;
   }
   #aurelix-ui .ax-assign-preset-card:hover {
     transform: translateY(-2px);
-    border-color: rgba(99, 102, 241, 0.6) !important;
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5) !important;
+    border-color: var(--ax-cyan) !important;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.55), 0 0 16px color-mix(in srgb, var(--ax-cyan) 24%, transparent) !important;
   }
   #aurelix-ui .ax-assign-preset-name {
     color: #ffd700 !important;
@@ -11155,14 +11326,14 @@ async function aurelixGetUpdateStatus(force = false) {
   #aurelix-ui .ax-card-head {
     background:linear-gradient(90deg,var(--ax-violet-haze),transparent 52%,var(--ax-accent-haze)) !important;
   }
-  #aurelix-ui input,
+  #aurelix-ui input:not([type="checkbox"]),
   #aurelix-ui select,
   #aurelix-ui textarea {
     background:color-mix(in srgb,var(--ax-panel) 92%,black 8%) !important;
     border-color:color-mix(in srgb,var(--ax-line) 80%,var(--ax-cyan) 20%) !important;
     color:var(--ax-text) !important;
   }
-  #aurelix-ui input:focus,
+  #aurelix-ui input:not([type="checkbox"]):focus,
   #aurelix-ui select:focus,
   #aurelix-ui textarea:focus {
     outline:none !important;
@@ -11195,6 +11366,7 @@ async function aurelixGetUpdateStatus(force = false) {
   #aurelix-ui[data-theme="deepOcean"]     { --ax-surface-top:#0b3040; --ax-surface-bottom:#03131b; }
   #aurelix-ui[data-theme="bloodMoon"]     { --ax-surface-top:#3a111d; --ax-surface-bottom:#14050a; }
   #aurelix-ui[data-theme="ultraviolet"]   { --ax-surface-top:#32134d; --ax-surface-bottom:#0d0618; }
+  #aurelix-ui[data-theme="poison"]        { --ax-surface-top:#142d18; --ax-surface-bottom:#050906; }
 
 
   `;
@@ -11212,10 +11384,31 @@ async function aurelixGetUpdateStatus(force = false) {
   const root = document.createElement('div');
   root.id = 'aurelix-ui';
   root.dataset.theme = DEFAULTS.theme;
+  const AURELIX_SVG_ICON = `
+    <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <linearGradient id="axHexGrad" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#00e5ff"/>
+          <stop offset="50%" stop-color="#39ff14"/>
+          <stop offset="100%" stop-color="#e879f9"/>
+        </linearGradient>
+        <radialGradient id="axCoreBg" cx="50%" cy="45%" r="55%">
+          <stop offset="0%" stop-color="#142b3b"/>
+          <stop offset="100%" stop-color="#050a10"/>
+        </radialGradient>
+      </defs>
+      <polygon points="32,3 58,17 58,47 32,61 6,47 6,17" fill="url(#axCoreBg)" stroke="url(#axHexGrad)" stroke-width="3"/>
+      <polygon points="32,9 52,20 52,44 32,55 12,44 12,20" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
+      <path d="M32 14 L46.5 46 H39.5 L36.2 38 H27.8 L24.5 46 H17.5 L32 14 Z" fill="rgba(0,229,255,0.16)" stroke="url(#axHexGrad)" stroke-width="2.2" stroke-linejoin="round"/>
+      <polygon points="32,23 29.4,32 34.6,32" fill="#e879f9"/>
+      <circle cx="32" cy="48.5" r="2.8" fill="#39ff14"/>
+      <path d="M12 32 H18 M46 32 H52" stroke="#00e5ff" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>`;
   root.innerHTML = `
     <div class="ax-shell">
       <header class="ax-header" id="ax-drag">
         <div class="ax-brand">
+          <span class="ax-brand-icon"><img src="https://raw.githubusercontent.com/cosmic451/afb-assets/main/aurelixauto.png" alt="AURELIX" style="width:100%;height:100%;object-fit:contain;border-radius:6px;display:block;"></span>
           <span class="ax-brand-main">Aurelix Auto Engine</span>
           <span class="ax-version">v${VERSION}</span>
         </div>
@@ -11328,6 +11521,7 @@ async function aurelixGetUpdateStatus(force = false) {
               <article class="ax-card ax-current-action" style="margin-top:16px;">
                 <div class="ax-card-head">
                   <h3>⚡ Current Action</h3>
+                  <button type="button" class="ax-summary-open-btn" id="ax-open-summary-btn" title="Open Session Summary">📊</button>
                 </div>
                 <div class="ax-action-body">
                   <div class="ax-action-main">
@@ -11339,25 +11533,6 @@ async function aurelixGetUpdateStatus(force = false) {
               </article>
             </div>
             <div>
-              <article class="ax-card ax-summary">
-                <div class="ax-card-head">
-                  <h3>📊 Session Summary</h3>
-                </div>
-                <div class="ax-summary-body">
-                  <div class="ax-summary-row"><span>Runtime</span><b id="ax-sum-runtime">00:00:00</b></div>
-                  <div class="ax-summary-row ax-summary-clickable" id="ax-summary-completed-row" role="button" tabindex="0" aria-expanded="false"><span>Targets Completed</span><b id="ax-sum-completed">0</b></div>
-                  <div class="ax-summary-detail" id="ax-summary-completed-detail"></div>
-                  <div class="ax-summary-row"><span>Total Damage</span><b id="ax-sum-damage">0</b></div>
-                  <div class="ax-summary-row"><span>Stamina Used</span><b id="ax-sum-stamina">0</b></div>
-                  <div class="ax-summary-row"><span>HP Potions</span><b id="ax-sum-hp-potions">0</b></div>
-                  <div class="ax-summary-row"><span>Stamina Potions</span><b id="ax-sum-stamina-potions">0</b></div>
-                  <div class="ax-summary-row"><span>Mana Potions</span><b id="ax-sum-mana-potions">0</b></div>
-                  <div class="ax-summary-row"><span>Mobs Looted</span><b id="ax-sum-mobs-looted">0</b></div>
-                  <div class="ax-summary-row"><span>XP Looted</span><b id="ax-sum-xp-loot">0</b></div>
-                  <div class="ax-summary-row ax-summary-clickable" id="ax-summary-errors-row" role="button" tabindex="0" aria-expanded="false"><span>Errors</span><b id="ax-sum-errors" style="color:var(--ax-red)">0</b></div>
-                  <div class="ax-summary-detail" id="ax-summary-errors-detail"></div>
-                </div>
-              </article>
               <article class="ax-card ax-manual-loot">
                 <div class="ax-card-head">
                   <h3>🎁 Manual Loot</h3>
@@ -11657,6 +11832,7 @@ async function aurelixGetUpdateStatus(force = false) {
                   <button class="ax-theme" data-theme="deepOcean">Deep Ocean</button>
                   <button class="ax-theme" data-theme="bloodMoon">Blood Moon</button>
                   <button class="ax-theme" data-theme="ultraviolet">Ultraviolet</button>
+                  <button class="ax-theme" data-theme="poison">Poison</button>
                 </div>
                 <div class="ax-setting-row" style="margin-top:20px;">
                   <div class="ax-setting-copy"><strong>Visual Effects</strong><small>Disable for low-end device safety.</small></div>
@@ -11771,6 +11947,32 @@ async function aurelixGetUpdateStatus(force = false) {
         <span id="ax-footer-right">Scanner: waiting</span>
       </footer>
 
+      <!-- Small Floating Session Summary Modal -->
+      <div class="ax-summary-modal" id="ax-summary-modal">
+        <div class="ax-summary-modal-card">
+          <div class="ax-card-head">
+            <h3>📊 Session Summary</h3>
+            <button type="button" class="ax-mini-action" id="ax-summary-modal-close" style="padding:4px 10px; font-weight:700;">✕</button>
+          </div>
+          <div class="ax-summary-body">
+            <div class="ax-summary-row"><span>⏱️ Runtime</span><b id="ax-sum-runtime">00:00:00</b></div>
+            <div class="ax-summary-row ax-summary-clickable" id="ax-summary-completed-row" role="button" tabindex="0" aria-expanded="false"><span>🎯 Targets Completed</span><b id="ax-sum-completed">0</b></div>
+            <div class="ax-summary-detail" id="ax-summary-completed-detail"></div>
+            <div class="ax-summary-row"><span>⚔️ Total Attacks</span><b id="ax-sum-attacks">0</b></div>
+            <div class="ax-summary-row"><span>💥 Total Damage</span><b id="ax-sum-damage">0</b></div>
+            <div class="ax-summary-row ax-summary-clickable" id="ax-summary-stamina-row" role="button" tabindex="0" aria-expanded="false"><span>⚡ Stamina Used</span><b id="ax-sum-stamina">0</b></div>
+            <div class="ax-summary-detail" id="ax-summary-stamina-detail"></div>
+            <div class="ax-summary-row"><span>❤️ HP Potions</span><b id="ax-sum-hp-potions">0</b></div>
+            <div class="ax-summary-row"><span>🧪 Stamina Potions</span><b id="ax-sum-stamina-potions">0</b></div>
+            <div class="ax-summary-row"><span>💧 Mana Potions</span><b id="ax-sum-mana-potions">0</b></div>
+            <div class="ax-summary-row"><span>🎁 Mobs Looted</span><b id="ax-sum-mobs-looted">0</b></div>
+            <div class="ax-summary-row"><span>✨ XP Looted</span><b id="ax-sum-xp-loot">0</b></div>
+            <div class="ax-summary-row ax-summary-clickable" id="ax-summary-errors-row" role="button" tabindex="0" aria-expanded="false"><span>⚠️ Errors</span><b id="ax-sum-errors" style="color:var(--ax-red)">0</b></div>
+            <div class="ax-summary-detail" id="ax-summary-errors-detail"></div>
+          </div>
+        </div>
+      </div>
+
       <!-- Monster Selection Modal Overlay — Integrated in Shell for Full Panel Resizing -->
       <div class="ax-assignment-modal" id="ax-assignment-modal">
         <div class="ax-assignment-modal-dialog">
@@ -11846,8 +12048,11 @@ async function aurelixGetUpdateStatus(force = false) {
       exp: null, expMax: null
     },
     completedTargets: {},
+    completedTargetsMeta: {},
+    staminaByTarget: {},
     summary: {
       completed: 0,
+      attacks: 0,
       damage: 0,
       staminaUsed: 0,
       hpPotions: 0,
@@ -11883,10 +12088,41 @@ async function aurelixGetUpdateStatus(force = false) {
   function renderSummaryDetails() {
     const completed = $('#ax-summary-completed-detail');
     if (completed) {
-      const entries = Object.entries(appState.completedTargets || {}).sort((a,b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-      completed.innerHTML = entries.length
-        ? entries.map(([name,count]) => `<div class="ax-summary-detail-row"><span>${safe(displayTargetName(name))}</span><b>×${fmt(count)}</b></div>`).join('')
-        : '<div class="ax-summary-empty">No targets completed in this session yet.</div>';
+      const metaEntries = Object.values(appState.completedTargetsMeta || {});
+      if (metaEntries.length) {
+        const sortByBossThenCount = (a, b) => (Number(!!b.isBoss) - Number(!!a.isBoss)) || ((Number(b.count) || 0) - (Number(a.count) || 0)) || String(a.name || '').localeCompare(String(b.name || ''));
+        const gateEntries = metaEntries.filter(x => x.source !== 'dungeon').sort(sortByBossThenCount);
+        const dungeonEntries = metaEntries.filter(x => x.source === 'dungeon').sort(sortByBossThenCount);
+        const renderGroup = (title, items) => {
+          if (!items.length) return '';
+          const rows = items.map(item => {
+            const tag = item.isBoss
+              ? '<span class="ax-boss-type-tag" style="margin-left:0;margin-right:6px;">BOSS</span>'
+              : '<span class="ax-mob-type-tag" style="margin-left:0;margin-right:6px;">NORMAL</span>';
+            return `<div class="ax-summary-detail-row"><span>${tag}${safe(displayTargetName(item.name))}</span><b>×${fmt(item.count)}</b></div>`;
+          }).join('');
+          return `<div style="font-size:10px;font-weight:800;letter-spacing:0.06em;text-transform:uppercase;color:var(--ax-cyan);margin:6px 0 3px;">${title}</div>${rows}`;
+        };
+        completed.innerHTML = renderGroup('🌌 Gate Monsters', gateEntries) + renderGroup('🏰 Dungeon Monsters', dungeonEntries);
+      } else {
+        const entries = Object.entries(appState.completedTargets || {}).sort((a,b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+        completed.innerHTML = entries.length
+          ? entries.map(([name,count]) => `<div class="ax-summary-detail-row"><span>${safe(displayTargetName(name))}</span><b>×${fmt(count)}</b></div>`).join('')
+          : '<div class="ax-summary-empty">No targets completed in this session yet.</div>';
+      }
+    }
+    const staminaDetail = $('#ax-summary-stamina-detail');
+    if (staminaDetail) {
+      const stamEntries = Object.values(appState.staminaByTarget || {})
+        .filter(x => Number(x?.stamina) > 0)
+        .sort((a, b) => (Number(b.stamina) || 0) - (Number(a.stamina) || 0) || String(a.name || '').localeCompare(String(b.name || '')));
+      staminaDetail.innerHTML = stamEntries.length
+        ? stamEntries.map(item => {
+            const srcIcon = item.source === 'dungeon' ? '🏰' : '🌌';
+            const tag = item.isBoss ? '<span class="ax-boss-type-tag" style="margin-left:4px;">BOSS</span>' : '';
+            return `<div class="ax-summary-detail-row"><span>${srcIcon} ${safe(displayTargetName(item.name))}${tag}</span><b>⚡ ${fmt(item.stamina)}</b></div>`;
+          }).join('')
+        : '<div class="ax-summary-empty">No stamina spent on mobs in this session yet.</div>';
     }
     const errors = $('#ax-summary-errors-detail');
     if (errors) {
@@ -12006,6 +12242,8 @@ async function aurelixGetUpdateStatus(force = false) {
     setBar('#ax-stamina-fill', pct(r.stamina, r.staminaMax));
     setBar('#ax-exp-fill', pct(r.exp, r.expMax));
     $('#ax-sum-completed').textContent = fmt(appState.summary.completed);
+    const attacksEl = $('#ax-sum-attacks');
+    if (attacksEl) attacksEl.textContent = fmt(appState.summary.attacks || 0);
     $('#ax-sum-damage').textContent = fmt(appState.summary.damage);
     $('#ax-sum-stamina').textContent = fmt(appState.summary.staminaUsed);
     $('#ax-sum-hp-potions').textContent = fmt(appState.summary.hpPotions);
@@ -12072,7 +12310,7 @@ async function aurelixGetUpdateStatus(force = false) {
     if (runtimeElement && runtimeElement.textContent !== runtimeLabel) runtimeElement.textContent = runtimeLabel;
   }
   let logsDirty = false;
-  const UI_LOG_TYPES = new Set(['system','scan','target','start','stop','attack','skill','hp','mana','stamina','resource','loot','success','warning','error']);
+  const UI_LOG_TYPES = new Set(['system','scan','target','start','stop','attack','combat','phase','done','mark','skill','hp','mana','stamina','resource','loot','success','warning','error']);
   function addLog(type, message) {
     const theme = UI_LOG_TYPES.has(type) ? type : 'system';
     appState.logs.push({
@@ -12088,7 +12326,7 @@ async function aurelixGetUpdateStatus(force = false) {
   function renderLogs() {
     const box = $('#ax-logs');
     const icons = {
-      system:'⚙', scan:'⌁', target:'◎', start:'▶', stop:'■', attack:'⚔', skill:'✦',
+      system:'⚙', scan:'⌁', target:'◎', start:'▶', stop:'■', attack:'⚔', combat:'⚔', phase:'◈', done:'✓', mark:'🌙', skill:'✦',
       hp:'❤', mana:'💧', stamina:'⚡', resource:'•', loot:'◆', success:'✓', warning:'⚠', error:'✖'
     };
     box.innerHTML = appState.logs.map(x => `
@@ -12279,10 +12517,10 @@ async function aurelixGetUpdateStatus(force = false) {
       const prettyName = displayTargetName(t.name || 'Unknown Target');
       const damageControls = t.phaseCapable
         ? `<div class="ax-phase-limits">
-            <label class="ax-phase-limit-box"><span>P1 DMG</span><input class="ax-num ax-target-limit" data-phase="phase1" data-target-key="${safe(t.key || '')}" type="number" min="0" value="${displayedTargetLimit(t, 'phase1')}" placeholder="0"></label>
-            <label class="ax-phase-limit-box"><span>P3 DMG</span><input class="ax-num ax-target-limit" data-phase="phase3" data-target-key="${safe(t.key || '')}" type="number" min="0" value="${displayedTargetLimit(t, 'phase3')}" placeholder="0"></label>
+            <label class="ax-phase-limit-box"><span>P1 DMG</span><input class="ax-num ax-target-limit" data-phase="phase1" data-target-key="${safe(t.key || '')}" type="text" inputmode="decimal" value="${displayedTargetLimit(t, 'phase1')}" placeholder="0 / 3m / 3b"></label>
+            <label class="ax-phase-limit-box"><span>P3 DMG</span><input class="ax-num ax-target-limit" data-phase="phase3" data-target-key="${safe(t.key || '')}" type="text" inputmode="decimal" value="${displayedTargetLimit(t, 'phase3')}" placeholder="0 / 3m / 3b"></label>
           </div>`
-        : `<input class="ax-num ax-target-limit" data-phase="phase1" data-target-key="${safe(t.key || '')}" type="number" min="0" value="${displayedTargetLimit(t, 'phase1')}" placeholder="Damage limit">`;
+        : `<input class="ax-num ax-target-limit" data-phase="phase1" data-target-key="${safe(t.key || '')}" type="text" inputmode="decimal" value="${displayedTargetLimit(t, 'phase1')}" placeholder="Damage (e.g. 3m, 3b)">`;
       return `
         <div class="ax-target-row${t.enabled ? ' is-selected' : ''}" data-target-key="${safe(t.key || '')}">
           <input class="ax-target-check" type="checkbox" data-target-key="${safe(t.key || '')}" ${t.enabled ? 'checked' : ''} title="Enable target">
@@ -12296,12 +12534,17 @@ async function aurelixGetUpdateStatus(force = false) {
     };
 
     $('#ax-target-list').innerHTML = grouped.size
-      ? [...grouped.entries()].map(([stage, targets]) => `
-          <div class="ax-target-group">
-            <div class="ax-target-stage">${safe(_axSelectedLoc.source === 'gate' ? '🌊 Wave • ' : '📍 Location • ')}${safe(stage)}</div>
+      ? [...grouped.entries()].map(([stage, targets]) => {
+          const allChecked = targets.length > 0 && targets.every(t => t.enabled);
+          return `
+          <div class="ax-target-group" data-stage-group="${safe(stage)}">
+            <div class="ax-target-stage">
+              <span>${safe(_axSelectedLoc.source === 'gate' ? '🌊 Wave • ' : '📍 Location • ')}${safe(stage)}</span>
+              <button type="button" class="ax-wave-select-all-btn" data-stage-select="${safe(stage)}">${allChecked ? '⬜ Deselect All' : '☑️ Select All'}</button>
+            </div>
             <div class="ax-target-stage-list">${targets.map(row).join('')}</div>
-          </div>
-        `).join('')
+          </div>`;
+        }).join('')
       : `<div class="ax-setting-copy"><small>No targets discovered for this location yet. Run the scanner to populate.</small></div>`;
   }
   
@@ -12626,12 +12869,23 @@ async function aurelixGetUpdateStatus(force = false) {
       return null;
     }
   }
+  const parseDamageShorthand = raw => {
+    const cleaned = String(raw ?? '').trim().replace(/,/g, '').replace(/\s+/g, '');
+    if (!cleaned) return 0;
+    const match = cleaned.match(/^(\d+(?:\.\d+)?)([kmbt])?$/i);
+    if (!match) return Math.max(0, Math.floor(Number(cleaned) || 0));
+    const num = Number(match[1]);
+    if (!Number.isFinite(num) || num < 0) return 0;
+    const suffix = (match[2] || '').toLowerCase();
+    const mult = suffix === 'k' ? 1e3 : suffix === 'm' ? 1e6 : suffix === 'b' ? 1e9 : suffix === 't' ? 1e12 : 1;
+    return Math.max(0, Math.floor(num * mult));
+  };
   const commitTargetLimit = input => {
     if (!input?.dataset?.targetKey) return;
     const prior = targetSaveTimers.get(input);
     if (prior) clearTimeout(prior);
     targetSaveTimers.delete(input);
-    const damageLimit = Math.max(0, Math.floor(Number(input.value) || 0));
+    const damageLimit = parseDamageShorthand(input.value);
     input.value = String(damageLimit);
     const phase = input.dataset.phase === 'phase3' ? 'phase3' : 'phase1';
     const draftKey = targetLimitDraftKey(input.dataset.targetKey, phase);
@@ -12815,6 +13069,41 @@ async function aurelixGetUpdateStatus(force = false) {
       if (eqPane && petPane) {
         eqPane.style.display = tab === 'equipment' ? 'block' : 'none';
         petPane.style.display = tab === 'pet' ? 'block' : 'none';
+      }
+      return;
+    }
+
+    if (clicked.closest('#ax-open-summary-btn')) {
+      renderOverview();
+      renderRuntime();
+      $('#ax-summary-modal')?.classList.add('open');
+      return;
+    }
+    if (clicked.closest('#ax-summary-modal-close') || clicked.matches('#ax-summary-modal')) {
+      $('#ax-summary-modal')?.classList.remove('open');
+      return;
+    }
+
+    const stageSelectBtn = clicked.closest('.ax-wave-select-all-btn[data-stage-select]');
+    if (stageSelectBtn) {
+      const group = stageSelectBtn.closest('.ax-target-group');
+      const boxes = group ? [...group.querySelectorAll('.ax-target-check[data-target-key]')] : [];
+      if (boxes.length) {
+        const enableAll = !boxes.every(b => b.checked);
+        const updates = [];
+        for (const box of boxes) {
+          const key = box.dataset.targetKey;
+          if (!key) continue;
+          box.checked = enableAll;
+          const item = appState.targets.find(t => t.key === key);
+          if (item) item.enabled = enableAll;
+          updates.push({ key, enabled: enableAll });
+        }
+        if (updates.length) {
+          if (window.AURELIX_ENGINE?.bulkSetTargetPolicies) window.AURELIX_ENGINE.bulkSetTargetPolicies(updates);
+          else updates.forEach(u => window.AURELIX_ENGINE?.setTargetPolicy?.(u.key, { enabled: u.enabled }));
+        }
+        renderTargets();
       }
       return;
     }
@@ -13143,10 +13432,10 @@ async function aurelixGetUpdateStatus(force = false) {
     if (el instanceof Element && el.matches('#ax-pet-picker-search')) { renderPetPicker(el.value); return; }
     if (!(el instanceof Element) || !el.matches('.ax-target-limit')) return;
     const phase = el.dataset.phase === 'phase3' ? 'phase3' : 'phase1';
-    pendingTargetLimits.set(targetLimitDraftKey(el.dataset.targetKey, phase), Math.max(0, Math.floor(Number(el.value) || 0)));
+    pendingTargetLimits.set(targetLimitDraftKey(el.dataset.targetKey, phase), parseDamageShorthand(el.value));
     const prior = targetSaveTimers.get(el);
     if (prior) clearTimeout(prior);
-    targetSaveTimers.set(el, setTimeout(() => commitTargetLimit(el), 180));
+    targetSaveTimers.set(el, setTimeout(() => commitTargetLimit(el), 350));
   });
   shadow.addEventListener('focusout', event => {
     const el = event.target;
@@ -13160,7 +13449,7 @@ async function aurelixGetUpdateStatus(force = false) {
     const changed = [];
     $$('.ax-target-limit').forEach(input => {
       if (!input?.dataset?.targetKey) return;
-      const damageLimit = Math.max(0, Math.floor(Number(input.value) || 0));
+      const damageLimit = parseDamageShorthand(input.value);
       const item = appState.targets.find(t => t.key === input.dataset.targetKey);
       if (!item) return;
       const phase = input.dataset.phase === 'phase3' ? 'phase3' : 'phase1';
@@ -13198,7 +13487,7 @@ async function aurelixGetUpdateStatus(force = false) {
     root.style.setProperty('--ax-w', `${width}px`);
     root.style.setProperty('--ax-h', `${height}px`);
     root.style.setProperty('--ax-scale', String(scale));
-    root.dataset.theme = ['crimsonCore','aegis','abyss','royal','forge','emerald','nova','cyberpunk','frostbite','voidglitch','aurora','solarFlare','obsidianGold','sakuraNight','pitchBlack','toxicMatrix','inferno','spectralGlass','neonNoir','deepOcean','bloodMoon','ultraviolet'].includes(theme) ? theme : DEFAULTS.theme;
+    root.dataset.theme = ['crimsonCore','aegis','abyss','royal','forge','emerald','nova','cyberpunk','frostbite','voidglitch','aurora','solarFlare','obsidianGold','sakuraNight','pitchBlack','toxicMatrix','inferno','spectralGlass','neonNoir','deepOcean','bloodMoon','ultraviolet','poison'].includes(theme) ? theme : DEFAULTS.theme;
     root.classList.toggle('ax-effects-off', !effects);
 
     $('#ax-size-width').value = width;
@@ -13252,7 +13541,7 @@ async function aurelixGetUpdateStatus(force = false) {
     renderStructuralIfVisible();
     if (name === 'combat') void refreshSkillsIntoUi(true);
     if (name === 'presets' || name === 'assignments') refreshLoadoutUi();
-    if (name === 'overview') renderOverview();
+    if (name === 'overview' || name === 'summary') renderOverview();
     if (name === 'updates') renderAurelixUpdateCenter();
   }
   $$('.ax-nav-btn').forEach(btn => btn.addEventListener('click', () => switchView(btn.dataset.view)));
@@ -13736,9 +14025,15 @@ renderAurelixUpdateCenter();
       window.AURELIX_ENGINE?.setPotionPolicy?.(input.dataset.potionKey, { limit });
     });
     $$('.ax-skill-check').forEach(box => { if (box.dataset.skillKey) window.AURELIX_ENGINE?.setActiveSkillPolicy?.(box.dataset.skillKey, { enabled: box.checked }); });
-    const mode = $('.ax-choice-btn.active')?.dataset?.mode;
+    const mode = $('#ax-mode-grid .ax-choice-btn.active')?.dataset?.mode;
+    const performanceMode = $('.ax-mode-btn[data-performance-mode].active')?.dataset?.performanceMode;
     const expThreshold = Math.max(1, Math.min(99, Math.round(Number($('#ax-exp-threshold-num')?.value) || 20)));
-    window.AURELIX_ENGINE?.setSettings?.({ ...(mode ? { mode } : {}), autoLoot: $('#ax-auto-loot')?.classList.contains('on') !== false, expThreshold });
+    window.AURELIX_ENGINE?.setSettings?.({
+      ...(mode ? { mode } : {}),
+      ...(performanceMode ? { performanceMode } : {}),
+      autoLoot: $('#ax-auto-loot')?.classList.contains('on') !== false,
+      expThreshold
+    });
     const width = clamp(Number($('#ax-size-width')?.value) || DEFAULTS.width, 760, 1320);
     const height = clamp(Number($('#ax-size-height')?.value) || DEFAULTS.height, 540, 920);
     const scalePct = clamp(Number($('#ax-size-scale')?.value) || 100, 90, 135);
@@ -13964,8 +14259,12 @@ renderAurelixUpdateCenter();
   }
   function normalizeEngineLogEntry(entry) {
     if (!entry || typeof entry !== 'object') return null;
+    const msg = String(entry.message || '');
     let type = String(entry.type || 'system').toLowerCase();
-    if (type === 'combat' || type === 'phase' || type === 'done') type = 'attack';
+    if (/\bmark\b|🌙/i.test(msg) && (type === 'combat' || type === 'skill' || type === 'attack')) type = 'mark';
+    else if (/\bhp\s+potion|health\s+potion|AUTO\s+HP\b/i.test(msg)) type = 'hp';
+    else if (/\bmana\s+potion|mp\s+potion|AUTO\s+MANA\b/i.test(msg)) type = 'mana';
+    if (type === 'combat') type = 'attack';
     if (!UI_LOG_TYPES.has(type)) type = 'system';
     const at = Date.parse(entry.at || '');
     return {
@@ -13973,7 +14272,7 @@ renderAurelixUpdateCenter();
         ? new Date(at).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'})
         : new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}),
       type,
-      message: String(entry.message || '')
+      message: msg
     };
   }
   function appendEngineLogEntry(entry, renderIfVisible = true) {
@@ -14043,6 +14342,8 @@ renderAurelixUpdateCenter();
         } else appState.currentTarget = null;
         if (runtime.summary) Object.assign(appState.summary, runtime.summary);
         if (runtime.completedTargets) appState.completedTargets = { ...runtime.completedTargets };
+        if (runtime.completedTargetsMeta) appState.completedTargetsMeta = { ...runtime.completedTargetsMeta };
+        if (runtime.staminaByTarget) appState.staminaByTarget = { ...runtime.staminaByTarget };
         if (runtime.activeLoadout || typeof runtime.loadoutInFlight === 'boolean') {
           const nextActive = runtime.activeLoadout || appState.loadouts.active;
           const nextBusy = !!runtime.loadoutInFlight;
@@ -14110,7 +14411,7 @@ renderAurelixUpdateCenter();
         }
         const footerState = `AURELIX • ${runtime.state}`;
         if ($('#ax-footer-left')?.textContent !== footerState) $('#ax-footer-left').textContent = footerState;
-        if (root.style.display !== 'none' && isViewActive('overview')) renderOverview();
+        if (root.style.display !== 'none' && (isViewActive('overview') || $('#ax-summary-modal')?.classList.contains('open'))) renderOverview();
         return;
       }
       const A = window.AURELIX;
@@ -14128,10 +14429,10 @@ renderAurelixUpdateCenter();
       if (runtime.summary) Object.assign(appState.summary, runtime.summary);
       if (typeof runtime.running === 'boolean') appState.running = runtime.running;
       mini.classList.toggle('ax-running', appState.running);
-      if (root.style.display !== 'none' && isViewActive('overview')) renderOverview();
+      if (root.style.display !== 'none' && (isViewActive('overview') || $('#ax-summary-modal')?.classList.contains('open'))) renderOverview();
     } catch (error) { console.error('[AURELIX UI] runtime sync failed', error); }
   }
-  for (const [rowId, detailId] of [['#ax-summary-completed-row','#ax-summary-completed-detail'],['#ax-summary-errors-row','#ax-summary-errors-detail']]) {
+  for (const [rowId, detailId] of [['#ax-summary-completed-row','#ax-summary-completed-detail'],['#ax-summary-stamina-row','#ax-summary-stamina-detail'],['#ax-summary-errors-row','#ax-summary-errors-detail']]) {
     const row = $(rowId);
     row?.addEventListener('click', () => toggleSummaryDetail(rowId, detailId));
     row?.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleSummaryDetail(rowId, detailId); } });
@@ -14359,7 +14660,7 @@ renderAurelixUpdateCenter();
   setInterval(() => {
     if (document.visibilityState === 'hidden' || root.style.display === 'none') return;
     try {
-      if (isViewActive('overview')) {
+      if (isViewActive('overview') || $('#ax-summary-modal')?.classList.contains('open')) {
         renderRuntime();
         const runtime = window.AURELIX_ENGINE?.getRuntimeState?.();
         if (runtime && typeof runtime.running === 'boolean' && runtime.running !== appState.running) {
